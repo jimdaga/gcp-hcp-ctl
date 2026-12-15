@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/openshift-online/gcp-hcp-ctl/internal/exit"
 	"github.com/spf13/cobra"
 
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/config"
@@ -746,8 +748,11 @@ func TestTeardownFormerProjectDefault(t *testing.T) {
 	}
 }
 
-// TestTeardownUnreadableSharedAccount checks a shared account whose policy
-// cannot be read is reported unconfirmed without blocking discovery.
+// TestTeardownUnreadableSharedAccount checks an unrelated shared account
+// whose policy cannot be read — one only the best-effort former-default scan
+// touches — is reported unconfirmed without keeping the component accounts:
+// deletion is gated on the known grant targets only, so an operator who
+// cannot read an unrelated team's account can still complete the teardown.
 func TestTeardownUnreadableSharedAccount(t *testing.T) {
 	cloud, rendered := newFakeTeardownCloud(t)
 	const locked = "locked@test-project.iam.gserviceaccount.com"
@@ -767,16 +772,165 @@ func TestTeardownUnreadableSharedAccount(t *testing.T) {
 	if !found {
 		t.Fatalf("unconfirmed = %+v, want the unreadable shared account", manifest.Unconfirmed)
 	}
-	if len(manifest.WorkerGrantMembers) != 1 || len(manifest.ServiceAccounts) != len(rendered.ServiceAccounts) {
-		t.Fatalf("discovery incomplete: worker=%v accounts=%v", manifest.WorkerGrantMembers, manifest.ServiceAccounts)
+	if len(manifest.UnreadableGrantTargets) != 0 || len(manifest.KeptAccounts()) != 0 {
+		t.Fatalf("an unrelated account must not gate deletion: targets=%v kept=%+v", manifest.UnreadableGrantTargets, manifest.KeptAccounts())
 	}
-	// The locked account may hold a grant discovery could not see: the
-	// component accounts are kept so a rerun can still find it.
-	if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err == nil || !strings.Contains(err.Error(), locked) {
-		t.Fatalf("err = %v, want teardown to report the unreadable shared account", err)
+	result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+	if err != nil {
+		t.Fatalf("teardown failed on an unrelated unreadable account: %v", err)
 	}
-	if len(cloud.deletedAccounts) != 0 {
-		t.Fatalf("deleted %v while grants on %s were unknown", cloud.deletedAccounts, locked)
+	if len(result.Kept) != 0 || len(cloud.deletedAccounts) != len(rendered.ServiceAccounts) {
+		t.Fatalf("kept=%+v deleted=%v, want every component account deleted", result.Kept, cloud.deletedAccounts)
+	}
+}
+
+// TestTeardownRolesOnlyRetry checks a retry after the component accounts are
+// already gone skips grant discovery: no binding can match without them, so
+// an unreadable unrelated policy or project default must not fail the run or
+// claim to keep accounts that no longer exist.
+func TestTeardownRolesOnlyRetry(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	// The previous run deleted the component accounts and pool but failed on
+	// the roles.
+	var remaining []*iamv1.ServiceAccount
+	for _, account := range cloud.accounts {
+		if !strings.HasPrefix(account.Email, rendered.InfraID+"-") {
+			remaining = append(remaining, account)
+		}
+	}
+	const locked = "locked@test-project.iam.gserviceaccount.com"
+	cloud.accounts = append(remaining, &iamv1.ServiceAccount{Email: locked, UniqueId: "locked"})
+	cloud.pools = nil
+	cloud.accountPolicyErrs = map[string]error{"projects/test-project/serviceAccounts/" + locked: &googleapi.Error{Code: 403, Message: "denied"}}
+	cloud.defaultComputeErr = &googleapi.Error{Code: 403, Message: "compute.projects.get denied"}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.ServiceAccounts) != 0 || len(manifest.Roles) != len(rendered.CustomRoles) {
+		t.Fatalf("manifest accounts=%v roles=%v, want roles only", manifest.ServiceAccounts, manifest.Roles)
+	}
+	if manifest.DefaultComputeUnknown || len(manifest.Unconfirmed) != 0 || len(manifest.SharedAccountGrants) != 0 {
+		t.Fatalf("grant discovery ran without component accounts: unknown=%v unconfirmed=%+v grants=%+v", manifest.DefaultComputeUnknown, manifest.Unconfirmed, manifest.SharedAccountGrants)
+	}
+	result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+	if err != nil {
+		t.Fatalf("roles-only retry failed: %v", err)
+	}
+	if len(result.Kept) != 0 || len(cloud.deletedRoles) != len(rendered.CustomRoles) {
+		t.Fatalf("kept=%+v roles deleted=%v", result.Kept, cloud.deletedRoles)
+	}
+}
+
+// TestTeardownLeavesConditionalInstallationGrants checks discovery and
+// teardown only match this installation's unconditional actAs bindings: iam
+// create never writes conditional grants, so a conditional binding naming a
+// component account (an administrator's time-limited grant) is left alone.
+func TestTeardownLeavesConditionalInstallationGrants(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	const unrelated = "unrelated@test-project.iam.gserviceaccount.com"
+	cloud.accounts = append(cloud.accounts, &iamv1.ServiceAccount{Email: unrelated, UniqueId: "unrelated"})
+	member := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+	resource := "projects/test-project/serviceAccounts/" + unrelated
+	const expression = `request.time < timestamp("2027-01-01T00:00:00Z")`
+	cloud.accountPolicies[resource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{
+		Role: workerActAsRole, Members: []string{member},
+		Condition: &iamv1.Expr{Title: "temporary", Expression: expression},
+	}}}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sharedMembers(manifest, unrelated); len(got) != 0 {
+		t.Fatalf("conditional grant discovered for stripping: %v", got)
+	}
+	if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	if _, touched := cloud.setPolicies[resource]; touched {
+		t.Fatal("teardown rewrote a policy holding only a conditional grant")
+	}
+
+	// The strip itself also leaves conditional bindings alone, even when the
+	// member is passed in explicitly.
+	cloud.accountPolicies[resource].Bindings = append(cloud.accountPolicies[resource].Bindings, &iamv1.Binding{Role: workerActAsRole, Members: []string{member}})
+	if _, err := stripActAsMembers(t.Context(), cloud, "test-project", unrelated, []string{member}, "sharedAccountGrant"); err != nil {
+		t.Fatal(err)
+	}
+	written := cloud.accountPolicies[resource]
+	if len(written.Bindings) != 1 || written.Bindings[0].Condition == nil || written.Bindings[0].Condition.Expression != expression || written.Bindings[0].Members[0] != member {
+		t.Fatalf("bindings = %+v, want only the untouched conditional grant", written.Bindings)
+	}
+}
+
+// TestTeardownConfirmationMatchesRetention checks the manifest and the
+// confirmation prompt apply the same retention rules as the teardown: a
+// known component default with nothing to strip is listed as kept with its
+// reason and is not counted among the accounts to destroy.
+func TestTeardownConfirmationMatchesRetention(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	defaultAccount := rendered.ServiceAccounts[1].Email
+	cloud.defaultCompute = defaultAccount
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := renderManifest(&out, manifest); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	want := len(rendered.ServiceAccounts) - 1
+	if !strings.Contains(text, fmt.Sprintf("Service accounts to delete (%d):", want)) {
+		t.Fatalf("manifest does not count %d deletable accounts:\n%s", want, text)
+	}
+	if !strings.Contains(text, "Service accounts that will be kept (1;") || !strings.Contains(text, defaultAccount+" (it is the project's default Compute Engine service account") {
+		t.Fatalf("manifest does not list the kept default with its reason:\n%s", text)
+	}
+	summary := teardownSummary(manifest)
+	if !strings.Contains(summary, fmt.Sprintf("%d service account(s)", want)) || !strings.Contains(summary, "1 service account(s) will be kept") {
+		t.Fatalf("summary = %q, want %d to destroy and 1 kept", summary, want)
+	}
+
+	result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+	if err == nil {
+		t.Fatal("teardown succeeded while keeping the project default")
+	}
+	if len(cloud.deletedAccounts) != want || len(result.Kept) != 1 || result.Kept[0].ID != defaultAccount {
+		t.Fatalf("deleted=%v kept=%+v, want execution to match the confirmation", cloud.deletedAccounts, result.Kept)
+	}
+}
+
+// TestReportTeardownStructuredOnFailure checks -o json/yaml emit the partial
+// teardown result, including kept accounts and reasons, before returning the
+// exit-2 failure.
+func TestReportTeardownStructuredOnFailure(t *testing.T) {
+	for _, format := range []string{"json", "yaml"} {
+		t.Run("When "+format+" it should emit the result and exit 2", func(t *testing.T) {
+			cmd := NewDestroyCommand()
+			var stdout bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.Flags().StringP("output", "o", "text", "output format")
+			if err := cmd.Flags().Set("output", format); err != nil {
+				t.Fatal(err)
+			}
+			result := &TeardownResult{
+				Removed: []RemovedResource{{Kind: "customRole", ID: "hcp_616263_x"}},
+				Kept:    []KeptResource{{Kind: "serviceAccount", ID: "abc-cloud-network@test-project.iam.gserviceaccount.com", Reason: keptAsProjectDefault}},
+			}
+			err := reportTeardown(cmd, "abc", &TeardownManifest{}, result, errors.New("kept service account(s)"))
+			var exitErr *exit.Error
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+				t.Fatalf("err = %v, want exit code 2", err)
+			}
+			if !strings.Contains(stdout.String(), "abc-cloud-network@test-project.iam.gserviceaccount.com") || !strings.Contains(stdout.String(), "default Compute Engine") {
+				t.Fatalf("%s output does not carry the kept account and reason:\n%s", format, stdout.String())
+			}
+		})
 	}
 }
 
@@ -933,8 +1087,8 @@ func TestTeardownCrossProjectDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(manifest.UnreadableSharedAccounts) != 0 || len(manifest.SharedAccountGrants) != 0 {
-		t.Fatalf("cross-project default was inspected: unreadable=%v grants=%+v", manifest.UnreadableSharedAccounts, manifest.SharedAccountGrants)
+	if len(manifest.UnreadableGrantTargets) != 0 || len(manifest.SharedAccountGrants) != 0 {
+		t.Fatalf("cross-project default was inspected: unreadable=%v grants=%+v", manifest.UnreadableGrantTargets, manifest.SharedAccountGrants)
 	}
 	found := false
 	for _, resource := range manifest.Unconfirmed {

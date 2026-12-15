@@ -2,6 +2,7 @@ package iam
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -109,14 +110,33 @@ func (o *DestroyOptions) runDestroy(cmd *cobra.Command) error {
 		}
 	}
 	result, err := RunTeardown(ctx, cloud, manifest, logr.FromSlogHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
-	if err != nil {
-		return &exit.Error{Code: 2, Err: err}
-	}
+	return reportTeardown(cmd, o.InfraID, manifest, result, err)
+}
+
+// reportTeardown writes the teardown outcome and maps it to the exit code.
+// In structured modes the result is emitted even when teardown failed, so
+// callers see what was removed and which accounts were kept and why; the
+// failure still exits 2, with any serialization error folded into it.
+func reportTeardown(cmd *cobra.Command, infraID string, manifest *TeardownManifest, result *TeardownResult, teardownErr error) error {
 	if access.Format(cmd) != output.FormatText {
-		return access.Structured(cmd, result)
+		if result != nil {
+			if err := access.Structured(cmd, result); err != nil {
+				if teardownErr == nil {
+					return &exit.Error{Code: 2, Err: err}
+				}
+				teardownErr = errors.Join(teardownErr, fmt.Errorf("writing the teardown result: %w", err))
+			}
+		}
+		if teardownErr != nil {
+			return &exit.Error{Code: 2, Err: teardownErr}
+		}
+		return nil
+	}
+	if teardownErr != nil {
+		return &exit.Error{Code: 2, Err: teardownErr}
 	}
 	fmt.Fprintf(humanOut(cmd), "Destroyed %d resource(s) for infra ID %s; the shared worker service account %s was kept (only this installation's members were stripped).\n",
-		len(result.Removed), o.InfraID, manifest.WorkerServiceAccount)
+		len(result.Removed), infraID, manifest.WorkerServiceAccount)
 	return nil
 }
 
@@ -155,9 +175,16 @@ func renderManifest(w io.Writer, manifest *TeardownManifest) error {
 			lines = append(lines, "  "+id)
 		}
 	}
-	lines = append(lines, fmt.Sprintf("Service accounts (%d):", len(manifest.ServiceAccounts)))
-	for _, email := range manifest.ServiceAccounts {
+	deletable := manifest.DeletableServiceAccounts()
+	lines = append(lines, fmt.Sprintf("Service accounts to delete (%d):", len(deletable)))
+	for _, email := range deletable {
 		lines = append(lines, "  "+email)
+	}
+	if kept := manifest.KeptAccounts(); len(kept) > 0 {
+		lines = append(lines, fmt.Sprintf("Service accounts that will be kept (%d; the run exits as failed until they can be removed):", len(kept)))
+		for _, account := range kept {
+			lines = append(lines, fmt.Sprintf("  %s (%s)", account.ID, account.Reason))
+		}
 	}
 	lines = append(lines, fmt.Sprintf("Workload identity pools (%d):", len(manifest.Pools)))
 	for _, pool := range manifest.Pools {
@@ -210,13 +237,23 @@ func renderUnconfirmed(w io.Writer, manifest *TeardownManifest) error {
 	return err
 }
 
+// teardownSummary restates what the confirmation puts at stake. It counts
+// only the service accounts teardown will try to delete, by the same rules
+// RunTeardown applies.
+func teardownSummary(manifest *TeardownManifest) string {
+	summary := fmt.Sprintf("\nThe %d role(s), %d service account(s), %d pool(s) and their bindings listed above will be destroyed.\n",
+		len(manifest.Roles), len(manifest.DeletableServiceAccounts()), len(manifest.Pools))
+	if kept := len(manifest.KeptAccounts()); kept > 0 {
+		summary += fmt.Sprintf("%d service account(s) will be kept for the reasons listed above.\n", kept)
+	}
+	return summary + "This cannot be undone (soft-deleted names stay reserved).\n"
+}
+
 // confirmTeardown shows the destruction summary and reads the answer. The
 // manifest itself was already rendered; the prompt restates what is at
 // stake.
 func confirmTeardown(manifest *TeardownManifest) bool {
-	fmt.Fprintf(os.Stderr, "\nThe %d role(s), %d service account(s), %d pool(s) and their bindings listed above will be destroyed.\n",
-		len(manifest.Roles), len(manifest.ServiceAccounts), len(manifest.Pools))
-	fmt.Fprintf(os.Stderr, "This cannot be undone (soft-deleted names stay reserved).\n")
+	fmt.Fprint(os.Stderr, teardownSummary(manifest))
 	fmt.Fprintf(os.Stderr, "Are you sure? [y/N]: ")
 
 	reader := bufio.NewReader(os.Stdin)

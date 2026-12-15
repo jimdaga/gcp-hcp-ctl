@@ -104,17 +104,19 @@ type TeardownManifest struct {
 	// DefaultComputeServiceAccount is the project's current Compute Engine
 	// default account when it is not WorkerServiceAccount; informational.
 	DefaultComputeServiceAccount string `json:"defaultComputeServiceAccount,omitempty"`
-	// SharedAccountGrants are this installation's actAs members on shared
-	// accounts other than WorkerServiceAccount: the project's current
-	// Compute Engine default and any former default the grant was applied
-	// to before the project default changed. The accounts are never
-	// deleted; siblings' members stay.
+	// SharedAccountGrants are this installation's unconditional actAs
+	// members on shared accounts other than WorkerServiceAccount: the
+	// project's current Compute Engine default and, from a best-effort scan,
+	// any former default the grant was applied to before the project default
+	// changed. The accounts are never deleted; siblings' members stay.
 	SharedAccountGrants []SharedAccountGrant `json:"sharedAccountGrants,omitempty"`
-	// UnreadableSharedAccounts are shared accounts whose IAM policy could
-	// not be read. This installation may hold actAs grants there that
-	// discovery could not see, so teardown keeps the component accounts:
-	// deleting them would leave those grants where a rerun cannot find them.
-	UnreadableSharedAccounts []string `json:"unreadableSharedAccounts,omitempty"`
+	// UnreadableGrantTargets are known grant targets — the project's current
+	// Compute Engine default — whose IAM policy could not be read. This
+	// installation's grants there are unknown, so teardown keeps the
+	// component accounts: deleting them would leave those grants where a
+	// rerun cannot find them. Unreadable unrelated accounts from the
+	// best-effort former-default scan are only reported as unconfirmed.
+	UnreadableGrantTargets []string `json:"unreadableGrantTargets,omitempty"`
 	// DefaultComputeUnknown records that the project's Compute Engine
 	// default could not be read. It may be one of this installation's
 	// component accounts, which teardown must never delete, so teardown
@@ -263,73 +265,14 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 		})
 	}
 
-	// The shared worker account: strip only this installation's members —
-	// the discovered component accounts holding actAs on it. Sibling
-	// installations' members are out of scope and untouched. The worker
-	// account may already be gone (Compute API never enabled, or the
-	// project default replaced); its grants vanished with it.
-	members, err := installationActAsMembers(ctx, cloud, projectID, manifest.WorkerServiceAccount, accountSet)
-	if err != nil {
-		return nil, fmt.Errorf("reading worker service-account IAM policy: %w", err)
-	}
-	manifest.WorkerGrantMembers = members
-
-	// The worker actAs grant is also applied to the project's Compute Engine
-	// default when it differs (NodePool VMs boot with it). The default can
-	// change after create, so the grant may sit on a former default the
-	// project no longer reports. Destroy has no record of where grants went
-	// — it runs from the infra ID alone — so every shared account is
-	// checked: all listed project accounts except this installation's own
-	// (deleted below, taking their policies with them), plus the current
-	// default in case it is not listed. Only this installation's members are
-	// ever stripped. A read failure must not block the rest of the teardown,
-	// so it is reported for manual inspection instead.
-	shared := map[string]bool{}
-	for _, account := range accounts {
-		if !accountSet[account.Email] && account.Email != manifest.WorkerServiceAccount {
-			shared[account.Email] = true
-		}
-	}
-	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
-	switch {
-	case err != nil:
-		manifest.DefaultComputeUnknown = true
-		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
-			Kind:   "defaultComputeServiceAccount",
-			ID:     "unknown",
-			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the project's listed accounts were still checked for this installation's grants, but the installation's service accounts are kept until the default can be read (it may be one of them) — grant compute.projects.get and re-run", err),
-		})
-	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount && !plan.ServiceAccountInProject(defaultCompute, projectID, manifest.ProjectNumber):
-		// iam create refuses cross-project defaults, so no installation
-		// grant was ever written there; it is reported, not inspected.
-		manifest.DefaultComputeServiceAccount = defaultCompute
-		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
-			Kind:   "defaultComputeServiceAccount",
-			ID:     defaultCompute,
-			Detail: "the project's default Compute Engine service account belongs to another project; iam create never grants on cross-project defaults, so it is not inspected",
-		})
-	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount:
-		manifest.DefaultComputeServiceAccount = defaultCompute
-		shared[defaultCompute] = true
-	}
-	for _, account := range sortedKeysOf(shared) {
-		members, err := installationActAsMembers(ctx, cloud, projectID, account, accountSet)
-		if err != nil {
-			kind := "serviceAccountPolicy"
-			if account == defaultCompute {
-				kind = "defaultComputeServiceAccount"
-			}
-			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
-				Kind:   kind,
-				ID:     account,
-				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); the installation's service accounts are kept until it can be read and re-run, or remove this installation's actAs members from it manually", err),
-			})
-			manifest.UnreadableSharedAccounts = append(manifest.UnreadableSharedAccounts, account)
-			continue
-		}
-		if len(members) > 0 {
-			sort.Strings(members)
-			manifest.SharedAccountGrants = append(manifest.SharedAccountGrants, SharedAccountGrant{ServiceAccount: account, Members: members})
+	// This installation's grants are recognized only through its component
+	// accounts. When none are left — a retry after a previous run deleted
+	// them — no binding can match, so the worker, project-default and
+	// shared-account reads are skipped: a failure there could not affect
+	// the cleanup that remains.
+	if len(accountSet) > 0 {
+		if err := discoverGrants(ctx, cloud, manifest, accounts, accountSet); err != nil {
+			return nil, err
 		}
 	}
 
@@ -430,11 +373,97 @@ func hexEncodeInfraID(infraID string) string {
 	return string(out)
 }
 
+// discoverGrants finds this installation's actAs members on the shared
+// accounts it may have granted. Two known grant targets gate deletion of the
+// component accounts: the standard worker account (an unreadable policy
+// stops discovery outright) and the project's current Compute Engine default
+// (an unreadable default or policy keeps the component accounts). A
+// best-effort scan of every other listed project account then picks up
+// grants left on a former default after the project default changed; a read
+// failure there is only reported, because a grant left on an account this
+// run cannot read refers to a component account about to be deleted, and
+// IAM never applies a deleted account's bindings to anything else.
+func discoverGrants(ctx context.Context, cloud discoverClient, manifest *TeardownManifest, accounts []*iamv1.ServiceAccount, accountSet map[string]bool) error {
+	projectID := manifest.ProjectID
+	// The shared worker account: strip only this installation's members.
+	// Sibling installations' members are untouched. The account may already
+	// be gone (Compute API never enabled, or the project default replaced);
+	// its grants vanished with it.
+	members, err := installationActAsMembers(ctx, cloud, projectID, manifest.WorkerServiceAccount, accountSet)
+	if err != nil {
+		return fmt.Errorf("reading worker service-account IAM policy: %w", err)
+	}
+	manifest.WorkerGrantMembers = members
+
+	// The project's current Compute Engine default, which NodePool VMs boot
+	// with and the worker grants are also applied to when it differs.
+	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	switch {
+	case err != nil:
+		manifest.DefaultComputeUnknown = true
+		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+			Kind:   "defaultComputeServiceAccount",
+			ID:     "unknown",
+			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the installation's service accounts are kept until it can be read (it may be one of them) — grant compute.projects.get and re-run", err),
+		})
+	case defaultCompute == "" || defaultCompute == manifest.WorkerServiceAccount:
+	case !plan.ServiceAccountInProject(defaultCompute, projectID, manifest.ProjectNumber):
+		// iam create refuses cross-project defaults, so no installation
+		// grant was ever written there; it is reported, not inspected.
+		manifest.DefaultComputeServiceAccount = defaultCompute
+		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+			Kind:   "defaultComputeServiceAccount",
+			ID:     defaultCompute,
+			Detail: "the project's default Compute Engine service account belongs to another project; iam create never grants on cross-project defaults, so it is not inspected",
+		})
+	default:
+		manifest.DefaultComputeServiceAccount = defaultCompute
+		members, err := installationActAsMembers(ctx, cloud, projectID, defaultCompute, accountSet)
+		if err != nil {
+			manifest.UnreadableGrantTargets = append(manifest.UnreadableGrantTargets, defaultCompute)
+			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+				Kind:   "defaultComputeServiceAccount",
+				ID:     defaultCompute,
+				Detail: fmt.Sprintf("could not read the project default's IAM policy (%v); the installation's service accounts are kept until it can be read and re-run, or remove this installation's actAs members from it manually", err),
+			})
+		} else if len(members) > 0 {
+			manifest.SharedAccountGrants = append(manifest.SharedAccountGrants, SharedAccountGrant{ServiceAccount: defaultCompute, Members: members})
+		}
+	}
+
+	// Best-effort scan for grants left on a former project default.
+	emails := make([]string, 0, len(accounts))
+	for _, account := range accounts {
+		emails = append(emails, account.Email)
+	}
+	sort.Strings(emails)
+	for _, email := range emails {
+		if accountSet[email] || email == manifest.WorkerServiceAccount || email == manifest.DefaultComputeServiceAccount {
+			continue
+		}
+		members, err := installationActAsMembers(ctx, cloud, projectID, email, accountSet)
+		if err != nil {
+			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+				Kind:   "serviceAccountPolicy",
+				ID:     email,
+				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); if it was a former project default, this installation may hold an actAs grant there — remove it manually (it refers to a deleted account and grants nothing once this teardown completes)", err),
+			})
+			continue
+		}
+		if len(members) > 0 {
+			manifest.SharedAccountGrants = append(manifest.SharedAccountGrants, SharedAccountGrant{ServiceAccount: email, Members: members})
+		}
+	}
+	return nil
+}
+
 // installationActAsMembers returns this installation's members — the
-// discovered component accounts — on an account's actAs binding. Sibling
-// installations' members are out of scope. The account may already be gone
-// (Compute API never enabled, or the project default replaced); its grants
-// vanished with it.
+// discovered component accounts — on an account's unconditional actAs
+// bindings, sorted. iam create only writes unconditional grants, so a
+// conditional binding naming a component account was granted by someone
+// else and is left alone. Sibling installations' members are out of scope.
+// The account may already be gone (Compute API never enabled, or the
+// project default replaced); its grants vanished with it.
 func installationActAsMembers(ctx context.Context, cloud discoverClient, projectID, account string, accountSet map[string]bool) ([]string, error) {
 	policy, err := cloud.GetServiceAccountIAMPolicy(ctx, fmt.Sprintf("projects/%s/serviceAccounts/%s", projectID, account))
 	if err != nil {
@@ -448,7 +477,7 @@ func installationActAsMembers(ctx context.Context, cloud discoverClient, project
 	}
 	var members []string
 	for _, binding := range policy.Bindings {
-		if binding.Role != workerActAsRole {
+		if binding.Role != workerActAsRole || iamBindingConditional(binding) {
 			continue
 		}
 		for _, member := range binding.Members {
@@ -457,5 +486,6 @@ func installationActAsMembers(ctx context.Context, cloud discoverClient, project
 			}
 		}
 	}
+	sort.Strings(members)
 	return members, nil
 }

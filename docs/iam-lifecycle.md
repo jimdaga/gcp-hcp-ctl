@@ -112,11 +112,13 @@ strips this installation's members from it.
 
 If the project default changes after `iam create`, the grants stay on the
 former default and the new default has none, so new NodePool VMs fail to
-boot until the new default is granted (see the repair below). `iam destroy`
-does not depend on the current default: it checks this installation's actAs
-members on every service account in the project (one IAM policy read per
-account) and strips them wherever they are, so a former default is cleaned up
-too.
+boot until the new default is granted (see the repair below). Finding grants
+on a former default does not depend on the current default: `iam destroy`
+also scans every other service account in the project for this
+installation's unconditional actAs members (one IAM policy read per account)
+and strips them wherever they are. Teardown as a whole still reads the
+current default — see [`iam destroy`](#6-iam-destroy--tear-the-installations-iam-down)
+for how an unreadable default is handled.
 
 ##### Repairing an existing cluster
 
@@ -261,31 +263,47 @@ removed (`--yes` skips the prompt for automation). Removal is convergent —
 re-running after a partial failure completes the remainder — and ordered:
 
 1. project bindings on the installation's roles,
-2. this installation's members on the shared worker service account and on
-   any other service account in the project (the project's current or former
-   Compute Engine default),
+2. this installation's unconditional actAs members on the shared worker
+   service account, on the project's current Compute Engine default, and on
+   any other project service account a best-effort scan finds them on (a
+   former default),
 3. the component service accounts,
 4. the workload identity providers, then the pools,
 5. the custom roles, last, once nothing references them.
 
 A rerun recognizes this installation's actAs grants only through its
 existing component accounts, so teardown keeps those accounts rather than
-delete them while a grant may still be outstanding:
+delete them while a grant on a **known grant target** — the standard worker
+account or the project's current Compute Engine default — may still be
+outstanding:
 
+- if reading the standard worker account's IAM policy fails (other than
+  not-found), discovery stops before anything is removed — fix access and
+  re-run;
 - if stripping an actAs grant fails, the accounts holding that grant are
   kept;
-- if a shared account's IAM policy cannot be read, every component account is
-  kept, because grants the installation may hold there are unknown. The run
-  reports the account; restore read access and re-run;
-- if the project's default Compute Engine service account cannot be read,
-  every component account is kept, because any of them may be the default.
-  Grant `compute.projects.get` and re-run.
+- if the project's current default, or its IAM policy, cannot be read, every
+  component account is kept: any of them may be the default, and grants
+  there are unknown. Grant `compute.projects.get` (or read access to that
+  account) and re-run.
 
 A component account that is the project's current Compute Engine default is
 also kept — other VMs may boot with it — after this installation's grants
 are stripped from it; change the project default and re-run to remove it.
-Kept accounts are listed with their reason, and the run exits as failed so
-the rerun is not missed.
+
+These retention rules are known before anything is removed, so the
+confirmation lists the accounts that will be kept with their reasons and
+counts only the accounts that will be deleted. Kept accounts are also
+reported in the result (`kept`, including in `-o json`/`-o yaml`), and the
+run exits as failed so the rerun is not missed.
+
+The former-default scan of other project accounts is best-effort: an account
+whose policy cannot be read is listed as unconfirmed and does not keep the
+component accounts. A grant left there refers to a component account this
+run deletes, and IAM never applies a deleted account's bindings to anything
+else, so it grants nothing; remove it manually if it was a former default.
+When no component accounts are left (for example, a rerun that only has
+custom roles to delete), grant discovery is skipped entirely.
 
 Two safety properties are guaranteed:
 
@@ -295,12 +313,11 @@ Two safety properties are guaranteed:
   every other shared account the installation's members are stripped from,
   including the project's current or former Compute Engine default, and
   unrelated bindings — conditional ones included — are written back
-  unchanged. If the project default or an account's IAM policy cannot be
-  read (for example, the Compute API is disabled or the caller lacks access
-  to that account), it is listed as unconfirmed for manual inspection and the
-  rest of the teardown proceeds; when an account's IAM policy is unreadable,
-  the component accounts are kept (see above) so a rerun can still find this
-  installation's grants there.
+  unchanged. Only unconditional bindings are stripped: `iam create` never
+  writes conditional grants, so a conditional binding naming a component
+  account is someone else's and is left alone. Unreadable defaults and
+  policies are listed as unconfirmed for manual inspection; whether the
+  component accounts are kept follows the rules above.
 - **Soft-deleted (tombstoned) roles and pools are listed for visibility but
   not touched** — they are already gone, and their names stay reserved by
   Google regardless.
