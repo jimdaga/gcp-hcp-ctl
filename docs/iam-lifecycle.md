@@ -265,10 +265,21 @@ re-running after a partial failure completes the remainder — and ordered:
 4. the workload identity providers, then the pools,
 5. the custom roles, last, once nothing references them.
 
-If stripping an actAs grant fails, the component accounts holding that grant
-are kept rather than deleted: a rerun recognizes this installation's grants
-only through its existing accounts, so keeping them is what lets the rerun
-find and remove the grant before deleting the account.
+A rerun recognizes this installation's actAs grants only through its
+existing component accounts, so teardown keeps those accounts rather than
+delete them while a grant may still be outstanding:
+
+- if stripping an actAs grant fails, the accounts holding that grant are
+  kept;
+- if a shared account's IAM policy cannot be read, every component account is
+  kept, because grants the installation may hold there are unknown. The run
+  reports the account; restore read access and re-run.
+
+A component account that is the project's current Compute Engine default is
+also kept — other VMs may boot with it — after this installation's grants
+are stripped from it; change the project default and re-run to remove it.
+Kept accounts are listed with their reason, and the run exits as failed so
+the rerun is not missed.
 
 Two safety properties are guaranteed:
 
@@ -281,7 +292,9 @@ Two safety properties are guaranteed:
   unchanged. If the project default or an account's IAM policy cannot be
   read (for example, the Compute API is disabled or the caller lacks access
   to that account), it is listed as unconfirmed for manual inspection and the
-  rest of the teardown proceeds.
+  rest of the teardown proceeds; when an account's IAM policy is unreadable,
+  the component accounts are kept (see above) so a rerun can still find this
+  installation's grants there.
 - **Soft-deleted (tombstoned) roles and pools are listed for visibility but
   not touched** — they are already gone, and their names stay reserved by
   Google regardless.

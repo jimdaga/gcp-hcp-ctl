@@ -511,10 +511,12 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		}
 	})
 
-	t.Run("When the project default's IAM policy cannot be read it should report it unconfirmed and continue", func(t *testing.T) {
+	t.Run("When the project default's IAM policy cannot be read it should keep the component accounts and complete on rerun", func(t *testing.T) {
 		cloud, rendered := newFakeTeardownCloud(t)
 		cloud.defaultCompute = legacyDefaultCompute
 		defaultResource := "projects/test-project/serviceAccounts/" + legacyDefaultCompute
+		mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+		cloud.accountPolicies[defaultResource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{Role: workerActAsRole, Members: []string{mine}}}}
 		cloud.accountPolicyErrs = map[string]error{defaultResource: &googleapi.Error{Code: 403, Message: "iam.serviceAccounts.getIamPolicy denied"}}
 
 		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
@@ -533,14 +535,38 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		if got := sharedMembers(manifest, legacyDefaultCompute); len(got) != 0 {
 			t.Fatalf("unreadable project default must not be a strip target: %v", got)
 		}
-		if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
-			t.Fatalf("teardown failed: %v", err)
+		result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+		if err == nil || !strings.Contains(err.Error(), legacyDefaultCompute) {
+			t.Fatalf("err = %v, want teardown to report the unreadable project default", err)
 		}
-		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts) {
-			t.Fatalf("accounts deleted = %v; teardown must proceed past the unreadable project default", cloud.deletedAccounts)
+		if len(cloud.deletedAccounts) != 0 {
+			t.Fatalf("deleted %v while grants on the unreadable project default were unknown", cloud.deletedAccounts)
+		}
+		if len(result.Kept) != len(rendered.ServiceAccounts) {
+			t.Fatalf("kept = %+v, want every component account", result.Kept)
+		}
+		if len(cloud.deletedRoles) != len(rendered.CustomRoles) || len(cloud.deletedPools) != 1 {
+			t.Fatalf("the rest of the teardown must proceed: roles=%v pools=%v", cloud.deletedRoles, cloud.deletedPools)
 		}
 		if _, touched := cloud.setPolicies[defaultResource]; touched {
 			t.Fatal("teardown rewrote a policy it could not read")
+		}
+
+		// Rerun once the policy is readable: the grant is found through the
+		// kept accounts, stripped, and the accounts are deleted.
+		delete(cloud.accountPolicyErrs, defaultResource)
+		manifest, err = DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+			t.Fatalf("rerun failed: %v", err)
+		}
+		if policyHasMember(cloud.accountPolicies[defaultResource], mine) {
+			t.Fatalf("rerun left %s on the project default", mine)
+		}
+		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts) {
+			t.Fatalf("rerun deleted %v, want every component account", cloud.deletedAccounts)
 		}
 	})
 
@@ -573,10 +599,11 @@ func TestTeardownPreservesConditionalBindings(t *testing.T) {
 	cloud, rendered := newFakeTeardownCloud(t)
 	workerResource := "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com"
 	mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+	const expression = `request.time.getHours("UTC") < 17`
 	conditional := &iamv1.Binding{
 		Role:      workerActAsRole,
 		Members:   []string{"user:ops@example.com"},
-		Condition: &iamv1.Expr{Title: "business-hours", Expression: `request.time.getHours("UTC") < 17`},
+		Condition: &iamv1.Expr{Title: "business-hours", Expression: expression},
 	}
 	cloud.accountPolicies[workerResource] = &iamv1.Policy{
 		Etag: "BwXyz123",
@@ -605,7 +632,7 @@ func TestTeardownPreservesConditionalBindings(t *testing.T) {
 		t.Fatalf("bindings = %+v, want the conditional and the unrelated binding only", written.Bindings)
 	}
 	kept := written.Bindings[0]
-	if kept.Condition == nil || kept.Condition.Title != "business-hours" || len(kept.Members) != 1 || kept.Members[0] != "user:ops@example.com" {
+	if kept.Condition == nil || kept.Condition.Title != "business-hours" || kept.Condition.Expression != expression || len(kept.Members) != 1 || kept.Members[0] != "user:ops@example.com" {
 		t.Errorf("conditional binding changed: %+v", kept)
 	}
 	if other := written.Bindings[1]; other.Role != "roles/iam.serviceAccountTokenCreator" || len(other.Members) != 1 {
@@ -690,6 +717,53 @@ func TestTeardownUnreadableSharedAccount(t *testing.T) {
 	}
 	if len(manifest.WorkerGrantMembers) != 1 || len(manifest.ServiceAccounts) != len(rendered.ServiceAccounts) {
 		t.Fatalf("discovery incomplete: worker=%v accounts=%v", manifest.WorkerGrantMembers, manifest.ServiceAccounts)
+	}
+	// The locked account may hold a grant discovery could not see: the
+	// component accounts are kept so a rerun can still find it.
+	if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err == nil || !strings.Contains(err.Error(), locked) {
+		t.Fatalf("err = %v, want teardown to report the unreadable shared account", err)
+	}
+	if len(cloud.deletedAccounts) != 0 {
+		t.Fatalf("deleted %v while grants on %s were unknown", cloud.deletedAccounts, locked)
+	}
+}
+
+// TestTeardownKeepsComponentAccountThatIsProjectDefault checks a component
+// account selected as the project's Compute Engine default is stripped of
+// this installation's grants but never deleted, while the other component
+// accounts are.
+func TestTeardownKeepsComponentAccountThatIsProjectDefault(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	defaultAccount := rendered.ServiceAccounts[1].Email
+	cloud.defaultCompute = defaultAccount
+	defaultResource := "projects/test-project/serviceAccounts/" + defaultAccount
+	mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+	cloud.accountPolicies[defaultResource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{Role: workerActAsRole, Members: []string{mine}}}}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.DefaultComputeServiceAccount != defaultAccount {
+		t.Fatalf("DefaultComputeServiceAccount = %q, want %q", manifest.DefaultComputeServiceAccount, defaultAccount)
+	}
+	result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+	if err == nil || !strings.Contains(err.Error(), defaultAccount) {
+		t.Fatalf("err = %v, want teardown to report the kept project default", err)
+	}
+	for _, deleted := range cloud.deletedAccounts {
+		if deleted == defaultAccount {
+			t.Fatalf("deleted the project's default Compute Engine service account %s", defaultAccount)
+		}
+	}
+	if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts)-1 {
+		t.Fatalf("deleted = %v, want every other component account", cloud.deletedAccounts)
+	}
+	if len(result.Kept) != 1 || result.Kept[0].ID != defaultAccount || !strings.Contains(result.Kept[0].Reason, "default Compute Engine") {
+		t.Fatalf("kept = %+v, want only the project default with its reason", result.Kept)
+	}
+	if policyHasMember(cloud.accountPolicies[defaultResource], mine) {
+		t.Fatalf("installation grant %s was not stripped from the kept project default", mine)
 	}
 }
 

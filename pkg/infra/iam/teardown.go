@@ -33,13 +33,26 @@ type RemovedResource struct {
 	ID string `json:"id"`
 }
 
-// TeardownResult is the teardown outcome: the manifest that was confirmed
-// and everything that was removed.
+// KeptResource records one installation resource teardown deliberately did
+// not remove, and why.
+type KeptResource struct {
+	// Kind is the resource kind (serviceAccount).
+	Kind string `json:"kind"`
+	// ID is the resource identifier.
+	ID string `json:"id"`
+	// Reason explains why it was kept and what clears it.
+	Reason string `json:"reason"`
+}
+
+// TeardownResult is the teardown outcome: the manifest that was confirmed,
+// everything that was removed, and anything deliberately kept.
 type TeardownResult struct {
 	// Manifest is the confirmed found set.
 	Manifest *TeardownManifest `json:"manifest"`
 	// Removed lists every removed resource, in removal order.
 	Removed []RemovedResource `json:"removed"`
+	// Kept lists installation resources that were deliberately not removed.
+	Kept []KeptResource `json:"kept,omitempty"`
 }
 
 // RunTeardown removes a confirmed manifest in dependency order:
@@ -50,8 +63,10 @@ type TeardownResult struct {
 // after a partial failure completes the remainder) and a failure does not
 // stop the remaining steps; all errors are reported together at the end.
 // The one dependency kept across a failure: a component account whose actAs
-// grant could not be stripped is not deleted, so the rerun can still find
-// and remove that grant.
+// grants could not be stripped, or could not be seen because a shared
+// account's policy was unreadable, is not deleted, so the rerun can still
+// find and remove those grants. A component account that is the project's
+// current Compute Engine default is never deleted.
 //
 // The shared worker service account is never deleted: only this
 // installation's members are stripped from its policy, so sibling
@@ -103,10 +118,35 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 	}
 
 	// 3. The component service accounts. Their IAM policies (the WIF
-	// bindings) vanish with them.
+	// bindings) vanish with them. Three cases keep an account instead:
+	//   - it is the project's current Compute Engine default: other VMs may
+	//     boot with it, so it is treated as shared and never deleted;
+	//   - its actAs grant on a shared account could not be stripped (step 2);
+	//   - a shared account's policy could not be read, so grants this
+	//     installation holds there are unknown.
+	// The last two keep the account so a rerun can still identify the
+	// grants through it; deleting it first would orphan them.
+	unreadable := strings.Join(manifest.UnreadableSharedAccounts, ", ")
+	if unreadable != "" {
+		failures = append(failures, fmt.Errorf("kept this installation's service accounts: the IAM policy of %s could not be read, so actAs grants the installation may hold there cannot be found once its accounts are deleted; restore read access and re-run iam destroy", unreadable))
+	}
+	keep := func(email, reason string) {
+		result.Kept = append(result.Kept, KeptResource{Kind: "serviceAccount", ID: email, Reason: reason})
+		logger.Info("Keeping service account", "email", email, "reason", reason)
+	}
 	for _, email := range manifest.ServiceAccounts {
+		if email == manifest.DefaultComputeServiceAccount {
+			reason := "it is the project's default Compute Engine service account; deleting it would leave VMs that rely on the default without their identity. Change the project default, then re-run iam destroy"
+			keep(email, reason)
+			failures = append(failures, fmt.Errorf("kept service account %s: %s", email, reason))
+			continue
+		}
 		if account, kept := retained[email]; kept {
-			logger.Info("Keeping service account until its actAs grant is removed; re-run iam destroy", "email", email, "grantedOn", account)
+			keep(email, fmt.Sprintf("its actAs grant on %s could not be removed; re-run iam destroy", account))
+			continue
+		}
+		if unreadable != "" {
+			keep(email, fmt.Sprintf("the IAM policy of %s could not be read; restore read access and re-run iam destroy", unreadable))
 			continue
 		}
 		resource := fmt.Sprintf("projects/%s/serviceAccounts/%s", manifest.ProjectID, email)

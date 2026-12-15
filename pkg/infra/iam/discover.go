@@ -109,6 +109,11 @@ type TeardownManifest struct {
 	// to before the project default changed. The accounts are never
 	// deleted; siblings' members stay.
 	SharedAccountGrants []SharedAccountGrant `json:"sharedAccountGrants,omitempty"`
+	// UnreadableSharedAccounts are shared accounts whose IAM policy could
+	// not be read. This installation may hold actAs grants there that
+	// discovery could not see, so teardown keeps the component accounts:
+	// deleting them would leave those grants where a rerun cannot find them.
+	UnreadableSharedAccounts []string `json:"unreadableSharedAccounts,omitempty"`
 	// Unconfirmed are resources whose names resemble this installation's
 	// namespace but whose recorded identity does not prove ownership; they
 	// are reported for manual inspection and never removed.
@@ -301,8 +306,9 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
 				Kind:   kind,
 				ID:     account,
-				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); remove this installation's actAs members from it manually", err),
+				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); the installation's service accounts are kept until it can be read and re-run, or remove this installation's actAs members from it manually", err),
 			})
+			manifest.UnreadableSharedAccounts = append(manifest.UnreadableSharedAccounts, account)
 			continue
 		}
 		if len(members) > 0 {
