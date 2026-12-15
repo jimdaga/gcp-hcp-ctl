@@ -235,9 +235,10 @@ Two safety properties are guaranteed:
   Only this installation's members are stripped from its policy; sibling
   installations in the same project keep their grants. The same holds for
   the project's default Compute Engine service account when it differs. If
-  the project default cannot be read (for example, the Compute API is
-  disabled), it is listed as unconfirmed for manual inspection and the rest
-  of the teardown proceeds.
+  the project default or its IAM policy cannot be read (for example, the
+  Compute API is disabled or the caller lacks access to that account), it is
+  listed as unconfirmed for manual inspection and the rest of the teardown
+  proceeds.
 - **Soft-deleted (tombstoned) roles and pools are listed for visibility but
   not touched** — they are already gone, and their names stay reserved by
   Google regardless.

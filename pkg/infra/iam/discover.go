@@ -253,9 +253,10 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 
 	// The project's Compute Engine default account, when it is not the
 	// standard worker account, carries the same actAs grant: NodePool VMs
-	// boot with it. Failing to read it must not block the rest of the
-	// teardown (the Compute API may be disabled), so it is reported for
-	// manual inspection instead.
+	// boot with it. Failing to read the account or its policy must not
+	// block the rest of the teardown (the Compute API may be disabled, or
+	// the caller may lack access to that one account), so it is reported
+	// for manual inspection instead.
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
 	switch {
 	case err != nil:
@@ -265,11 +266,16 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); if it is not %s, remove this installation's actAs members from it manually", err, manifest.WorkerServiceAccount),
 		})
 	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount:
-		manifest.DefaultComputeServiceAccount = defaultCompute
 		members, err := installationActAsMembers(ctx, cloud, projectID, defaultCompute, accountSet)
 		if err != nil {
-			return nil, fmt.Errorf("reading the default Compute Engine service-account IAM policy: %w", err)
+			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+				Kind:   "defaultComputeServiceAccount",
+				ID:     defaultCompute,
+				Detail: fmt.Sprintf("could not read the IAM policy of the project's default Compute Engine service account (%v); remove this installation's actAs members from it manually", err),
+			})
+			break
 		}
+		manifest.DefaultComputeServiceAccount = defaultCompute
 		manifest.DefaultComputeGrantMembers = members
 	}
 

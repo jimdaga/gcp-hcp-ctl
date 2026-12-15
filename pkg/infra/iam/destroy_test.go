@@ -486,6 +486,39 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		}
 	})
 
+	t.Run("When the project default's IAM policy cannot be read it should report it unconfirmed and continue", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.defaultCompute = legacyDefaultCompute
+		defaultResource := "projects/test-project/serviceAccounts/" + legacyDefaultCompute
+		cloud.accountPolicyErrs = map[string]error{defaultResource: &googleapi.Error{Code: 403, Message: "iam.serviceAccounts.getIamPolicy denied"}}
+
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatalf("discovery failed on an unreadable project default policy: %v", err)
+		}
+		found := false
+		for _, resource := range manifest.Unconfirmed {
+			if resource.Kind == "defaultComputeServiceAccount" && resource.ID == legacyDefaultCompute {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("unconfirmed = %+v, want the project default with an unreadable policy", manifest.Unconfirmed)
+		}
+		if manifest.DefaultComputeServiceAccount != "" || len(manifest.DefaultComputeGrantMembers) != 0 {
+			t.Fatalf("unreadable project default must not be a strip target: %q %v", manifest.DefaultComputeServiceAccount, manifest.DefaultComputeGrantMembers)
+		}
+		if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+			t.Fatalf("teardown failed: %v", err)
+		}
+		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts) {
+			t.Fatalf("accounts deleted = %v; teardown must proceed past the unreadable project default", cloud.deletedAccounts)
+		}
+		if _, touched := cloud.setPolicies[defaultResource]; touched {
+			t.Fatal("teardown rewrote a policy it could not read")
+		}
+	})
+
 	t.Run("When the project default cannot be read it should report it unconfirmed and continue", func(t *testing.T) {
 		cloud, rendered := newFakeTeardownCloud(t)
 		cloud.defaultComputeErr = errors.New("compute API disabled")

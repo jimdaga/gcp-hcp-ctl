@@ -23,6 +23,8 @@ type fakeDiscoverCloud struct {
 	// empty serves the standard PROJECT_NUMBER-compute account.
 	defaultCompute    string
 	defaultComputeErr error
+	// accountPolicyErrs fails reads of specific account IAM policies.
+	accountPolicyErrs map[string]error
 }
 
 func (f *fakeDiscoverCloud) GetProjectNumber(context.Context) (int64, error) {
@@ -60,6 +62,9 @@ func (f *fakeDiscoverCloud) GetProjectIAMPolicy(context.Context) (*cloudresource
 }
 
 func (f *fakeDiscoverCloud) GetServiceAccountIAMPolicy(_ context.Context, resource string) (*iamv1.Policy, error) {
+	if err, found := f.accountPolicyErrs[resource]; found {
+		return nil, err
+	}
 	return f.accountPolicies[resource], nil
 }
 
