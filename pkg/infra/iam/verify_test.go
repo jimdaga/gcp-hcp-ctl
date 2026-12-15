@@ -824,12 +824,31 @@ func TestVerifyProjectDefaultCompute(t *testing.T) {
 		}
 	})
 
-	t.Run("When the project default cannot be read it should fail", func(t *testing.T) {
+	t.Run("When the project default cannot be read it should report drift and verify the rest", func(t *testing.T) {
 		cluster, templates, rendered := verifyFixture(t)
 		cloud := inSyncCloud(t, rendered)
 		cloud.defaultComputeErr = errors.New("compute.projects.get denied")
-		if _, err := runVerify(t, cluster, templates, cloud); err == nil || !strings.Contains(err.Error(), "default Compute Engine service account") {
-			t.Fatalf("err = %v, want default Compute Engine service account read error", err)
+		verification, err := runVerify(t, cluster, templates, cloud)
+		if err != nil {
+			t.Fatalf("verify aborted on an unreadable project default: %v", err)
+		}
+		if verification.InSync {
+			t.Fatal("verification is in sync, want the unreadable default reported")
+		}
+		unreadable, workerMatches := false, 0
+		for _, grant := range verification.Grants {
+			if grant.Status == StatusDiverged && strings.Contains(grant.Detail, "compute.projects.get") {
+				unreadable = true
+			}
+			if grant.On == rendered.WorkerServiceAccount && grant.Status == StatusMatches {
+				workerMatches++
+			}
+		}
+		if !unreadable {
+			t.Fatalf("grants = %+v, want a diverged finding for the unreadable default", verification.Grants)
+		}
+		if workerMatches != len(rendered.WorkerServiceAccountGrants) {
+			t.Fatalf("worker grants matched = %d, want %d: the rest of the report must still be produced", workerMatches, len(rendered.WorkerServiceAccountGrants))
 		}
 	})
 }

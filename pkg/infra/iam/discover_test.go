@@ -8,6 +8,7 @@ import (
 
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	cloudresourcemanager "google.golang.org/api/cloudresourcemanager/v1"
+	"google.golang.org/api/googleapi"
 	iamv1 "google.golang.org/api/iam/v1"
 )
 
@@ -26,6 +27,10 @@ type fakeDiscoverCloud struct {
 	defaultComputeErr error
 	// accountPolicyErrs fails reads of specific account IAM policies.
 	accountPolicyErrs map[string]error
+	// transientPolicyErrs fails the next N reads of a policy with a 503.
+	transientPolicyErrs map[string]int
+	// policyReads counts policy reads per resource.
+	policyReads map[string]int
 }
 
 func (f *fakeDiscoverCloud) GetProjectNumber(context.Context) (int64, error) {
@@ -63,6 +68,14 @@ func (f *fakeDiscoverCloud) GetProjectIAMPolicy(context.Context) (*cloudresource
 }
 
 func (f *fakeDiscoverCloud) GetServiceAccountIAMPolicy(_ context.Context, resource string) (*iamv1.Policy, error) {
+	if f.policyReads == nil {
+		f.policyReads = map[string]int{}
+	}
+	f.policyReads[resource]++
+	if f.transientPolicyErrs[resource] > 0 {
+		f.transientPolicyErrs[resource]--
+		return nil, &googleapi.Error{Code: 503, Message: "backend unavailable"}
+	}
 	if err, found := f.accountPolicyErrs[resource]; found {
 		return nil, err
 	}

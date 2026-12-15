@@ -208,9 +208,10 @@ var (
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	// serviceAccountEmailPattern bounds the Compute Engine default account.
 	// Google-managed defaults live in developer.gserviceaccount.com (including
-	// legacy PROJECT_NUMBER-<hash> accounts); a replaced default is a
+	// legacy PROJECT_NUMBER-<hash> accounts) or are the App Engine default
+	// (PROJECT_ID@appspot.gserviceaccount.com); a replaced default is a
 	// user-managed iam.gserviceaccount.com account.
-	serviceAccountEmailPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}@([a-z][a-z0-9-]{4,28}[a-z0-9]\.iam|developer)\.gserviceaccount\.com$`)
+	serviceAccountEmailPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}@([a-z][a-z0-9-]{4,28}[a-z0-9]\.iam|developer|appspot)\.gserviceaccount\.com$`)
 )
 
 // Build renders the contract into the exact resources and grants for the
@@ -495,8 +496,9 @@ func sortedCopy(in []string) []string {
 }
 
 // ServiceAccountInProject reports whether email names a service account
-// owned by the project: a Google-managed PROJECT_NUMBER-*@developer account
-// or a user-managed account in the project's iam.gserviceaccount.com domain.
+// owned by the project: a Google-managed PROJECT_NUMBER-*@developer account,
+// the project's App Engine default PROJECT_ID@appspot account, or a
+// user-managed account in the project's iam.gserviceaccount.com domain.
 // Worker grants address accounts as projects/PROJECT_ID/serviceAccounts/EMAIL,
 // which is only valid for accounts the project owns.
 func ServiceAccountInProject(email, projectID, projectNumber string) bool {
@@ -509,6 +511,8 @@ func ServiceAccountInProject(email, projectID, projectNumber string) bool {
 		return true
 	case "developer.gserviceaccount.com":
 		return projectNumber != "" && strings.HasPrefix(local, projectNumber+"-")
+	case "appspot.gserviceaccount.com":
+		return local == projectID
 	}
 	return false
 }

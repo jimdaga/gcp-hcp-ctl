@@ -2,13 +2,16 @@ package iam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	cloudresourcemanager "google.golang.org/api/cloudresourcemanager/v1"
+	"google.golang.org/api/googleapi"
 	iamv1 "google.golang.org/api/iam/v1"
 )
 
@@ -102,7 +105,9 @@ type TeardownManifest struct {
 	// worker service account's actAs binding; siblings' members stay.
 	WorkerGrantMembers []string `json:"workerGrantMembers"`
 	// DefaultComputeServiceAccount is the project's current Compute Engine
-	// default account when it is not WorkerServiceAccount; informational.
+	// default account when it is not WorkerServiceAccount, including a
+	// cross-project default. A component account equal to it is never
+	// deleted (see KeptAccounts).
 	DefaultComputeServiceAccount string `json:"defaultComputeServiceAccount,omitempty"`
 	// SharedAccountGrants are this installation's unconditional actAs
 	// members on shared accounts other than WorkerServiceAccount: the
@@ -117,11 +122,6 @@ type TeardownManifest struct {
 	// rerun cannot find them. Unreadable unrelated accounts from the
 	// best-effort former-default scan are only reported as unconfirmed.
 	UnreadableGrantTargets []string `json:"unreadableGrantTargets,omitempty"`
-	// DefaultComputeUnknown records that the project's Compute Engine
-	// default could not be read. It may be one of this installation's
-	// component accounts, which teardown must never delete, so teardown
-	// keeps every component account until a rerun can read it.
-	DefaultComputeUnknown bool `json:"defaultComputeUnknown,omitempty"`
 	// Unconfirmed are resources whose names resemble this installation's
 	// namespace but whose recorded identity does not prove ownership; they
 	// are reported for manual inspection and never removed.
@@ -374,15 +374,15 @@ func hexEncodeInfraID(infraID string) string {
 }
 
 // discoverGrants finds this installation's actAs members on the shared
-// accounts it may have granted. Two known grant targets gate deletion of the
-// component accounts: the standard worker account (an unreadable policy
-// stops discovery outright) and the project's current Compute Engine default
-// (an unreadable default or policy keeps the component accounts). A
-// best-effort scan of every other listed project account then picks up
-// grants left on a former default after the project default changed; a read
-// failure there is only reported, because a grant left on an account this
-// run cannot read refers to a component account about to be deleted, and
-// IAM never applies a deleted account's bindings to anything else.
+// accounts it may have granted. Two known grant targets gate the teardown:
+// the standard worker account and the project's current Compute Engine
+// default. Failing to read the worker policy or the default itself stops
+// discovery before anything is removed — without the default, teardown
+// cannot tell whether one of the component accounts is it — while an
+// unreadable default policy keeps the component accounts. A best-effort scan
+// of the other listed project accounts then picks up grants left on a
+// former default after the project default changed; a read failure there is
+// only reported.
 func discoverGrants(ctx context.Context, cloud discoverClient, manifest *TeardownManifest, accounts []*iamv1.ServiceAccount, accountSet map[string]bool) error {
 	projectID := manifest.ProjectID
 	// The shared worker account: strip only this installation's members.
@@ -398,15 +398,14 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 	// The project's current Compute Engine default, which NodePool VMs boot
 	// with and the worker grants are also applied to when it differs.
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	if err == nil && defaultCompute == "" {
+		err = errors.New("no default service account reported")
+	}
+	if err != nil {
+		return fmt.Errorf("reading the project's default Compute Engine service account: %w — teardown needs it to tell whether one of this installation's service accounts is the project default; grant compute.projects.get (for example roles/compute.viewer), enable the Compute Engine API if it is disabled, and re-run (nothing was removed)", err)
+	}
 	switch {
-	case err != nil:
-		manifest.DefaultComputeUnknown = true
-		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
-			Kind:   "defaultComputeServiceAccount",
-			ID:     "unknown",
-			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the installation's service accounts are kept until it can be read (it may be one of them) — grant compute.projects.get and re-run", err),
-		})
-	case defaultCompute == "" || defaultCompute == manifest.WorkerServiceAccount:
+	case defaultCompute == manifest.WorkerServiceAccount:
 	case !plan.ServiceAccountInProject(defaultCompute, projectID, manifest.ProjectNumber):
 		// iam create refuses cross-project defaults, so no installation
 		// grant was ever written there; it is reported, not inspected.
@@ -418,7 +417,7 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 		})
 	default:
 		manifest.DefaultComputeServiceAccount = defaultCompute
-		members, err := installationActAsMembers(ctx, cloud, projectID, defaultCompute, accountSet)
+		members, err := readActAsMembers(ctx, cloud, projectID, defaultCompute, accountSet)
 		if err != nil {
 			manifest.UnreadableGrantTargets = append(manifest.UnreadableGrantTargets, defaultCompute)
 			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
@@ -431,22 +430,29 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 		}
 	}
 
-	// Best-effort scan for grants left on a former project default.
-	emails := make([]string, 0, len(accounts))
+	// Best-effort scan for grants left on a former project default. Accounts
+	// carrying any installation's ownership stamp are skipped: they are HCP
+	// component accounts, never a Compute default the CLI granted on, and a
+	// project with many installations would otherwise spend a policy read on
+	// each of them.
+	var emails []string
 	for _, account := range accounts {
+		if accountSet[account.Email] || account.Email == manifest.WorkerServiceAccount || account.Email == manifest.DefaultComputeServiceAccount {
+			continue
+		}
+		if stampedInstallation(account.Description, accountOwnershipStamp) != "" {
+			continue
+		}
 		emails = append(emails, account.Email)
 	}
 	sort.Strings(emails)
 	for _, email := range emails {
-		if accountSet[email] || email == manifest.WorkerServiceAccount || email == manifest.DefaultComputeServiceAccount {
-			continue
-		}
-		members, err := installationActAsMembers(ctx, cloud, projectID, email, accountSet)
+		members, err := readActAsMembers(ctx, cloud, projectID, email, accountSet)
 		if err != nil {
 			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
 				Kind:   "serviceAccountPolicy",
 				ID:     email,
-				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); if it was a former project default, this installation may hold an actAs grant there — remove it manually (it refers to a deleted account and grants nothing once this teardown completes)", err),
+				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); if it was a former project default, this installation may hold an actAs grant there — remove it manually (once this teardown deletes the component account the grant names, it grants nothing unless that account is undeleted)", err),
 			})
 			continue
 		}
@@ -455,6 +461,41 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 		}
 	}
 	return nil
+}
+
+// Short retry for best-effort policy reads: a transient error on one of many
+// accounts should not turn into an unconfirmed finding, but the long IAM
+// propagation retry would make a large scan crawl.
+const (
+	policyReadAttempts = 3
+	policyReadBackoff  = 500 * time.Millisecond
+)
+
+// readActAsMembers is installationActAsMembers with a short retry on
+// transient errors (rate limiting and server errors).
+func readActAsMembers(ctx context.Context, cloud discoverClient, projectID, account string, accountSet map[string]bool) ([]string, error) {
+	backoff := policyReadBackoff
+	for attempt := 1; ; attempt++ {
+		members, err := installationActAsMembers(ctx, cloud, projectID, account, accountSet)
+		if err == nil || attempt == policyReadAttempts || !isTransientReadError(err) {
+			return members, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+}
+
+// isTransientReadError reports rate limiting and server errors.
+func isTransientReadError(err error) bool {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.Code == 429 || apiErr.Code >= 500
 }
 
 // installationActAsMembers returns this installation's members — the

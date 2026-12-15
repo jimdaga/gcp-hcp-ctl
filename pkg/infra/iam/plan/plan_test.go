@@ -519,6 +519,8 @@ func TestServiceAccountInProject(t *testing.T) {
 		{"123456789-compute@developer.gserviceaccount.com", true},
 		{legacyDefault, true},
 		{"custom@my-project.iam.gserviceaccount.com", true},
+		{"my-project@appspot.gserviceaccount.com", true},
+		{"other-project@appspot.gserviceaccount.com", false},
 		{"987654321-compute@developer.gserviceaccount.com", false},
 		{"custom@other-project.iam.gserviceaccount.com", false},
 		{"custom@my-project-2.iam.gserviceaccount.com", false},
@@ -540,5 +542,32 @@ func TestBuildRejectsCrossProjectDefault(t *testing.T) {
 		if _, err := Build(loadBaseline(t).Spec, input); err == nil || !strings.Contains(err.Error(), "belongs to another project") {
 			t.Errorf("%s: err = %v, want cross-project rejection", email, err)
 		}
+	}
+}
+
+// TestBuildSortsGrantsAcrossTargets checks worker grants on both targets are
+// strictly ordered by member, role, then target account, so a plan with a
+// non-standard project default renders deterministically.
+func TestBuildSortsGrantsAcrossTargets(t *testing.T) {
+	input := goldenInput()
+	input.DefaultComputeServiceAccount = legacyDefault
+	plan, err := Build(loadBaseline(t).Spec, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := plan.WorkerServiceAccountGrants
+	for i := 1; i < len(grants); i++ {
+		a, b := grants[i-1], grants[i]
+		key := func(g WorkerServiceAccountGrant) string {
+			return g.Member + "\x00" + g.Role + "\x00" + g.OnServiceAccount
+		}
+		if key(a) >= key(b) {
+			t.Fatalf("grants %d and %d out of order: %+v then %+v", i-1, i, a, b)
+		}
+	}
+	// Each member's two grants are adjacent and cover both targets; the
+	// target account breaks the tie between them.
+	if grants[0].Member != grants[1].Member || grants[0].OnServiceAccount == grants[1].OnServiceAccount {
+		t.Fatalf("first member's grants = %+v, %+v, want one per target", grants[0], grants[1])
 	}
 }

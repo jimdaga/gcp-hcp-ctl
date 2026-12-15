@@ -271,7 +271,7 @@ func applyWorkerGrants(ctx context.Context, preview *Preview, cloud applyClient,
 			added, err = cloud.AddServiceAccountIAMRoles(ctx, resource, grant.Member, []string{grant.Role})
 			return err
 		}); err != nil {
-			return fmt.Errorf("granting %s on the worker service account %s: %w", grant.Member, grant.OnServiceAccount, err)
+			return fmt.Errorf("granting %s actAs on service account %s: %w", grant.Member, grant.OnServiceAccount, err)
 		}
 		state := ReceiptPreexisting
 		if slices.Contains(added, grant.Role) {

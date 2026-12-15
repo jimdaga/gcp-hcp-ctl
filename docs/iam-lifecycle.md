@@ -97,28 +97,33 @@ changed, report a different account — for example a legacy
 `PROJECT_NUMBER-<hash>@developer.gserviceaccount.com`. Without actAs on that
 account, CAPG fails every VM create with `SERVICE_ACCOUNT_ACCESS_DENIED`.
 
-`iam create` reads the project default (this needs `compute.projects.get`,
-for example `roles/compute.viewer`). When it differs from the standard worker
-account, the worker actAs grants are applied to **both** accounts, the
+`iam create`, `iam update`, `iam verify` and `iam destroy` all read the
+project default, which needs `compute.projects.get` (for example
+`roles/compute.viewer`). When it differs from the standard worker account,
+`iam create` applies the worker actAs grants to **both** accounts, the
 preview warns and names the project default, and the receipt records both
 grants. The Cluster still records the standard worker account, which is what
 the platform contract requires. A project default that does not exist blocks
 the run, and so does a default owned by another project: worker grants
 address accounts in the customer project, so cross-project defaults are not
-supported — set the project default to an account in the project. `iam
-verify` reports a cross-project default as `DIVERGED`. `iam verify` expects the grants on the project default too, `iam
-update` converges them when it applies a new contract, and `iam destroy`
-strips this installation's members from it.
+supported — set the project default to an account in the project.
+
+`iam verify` expects the grants on the project default too; it reports a
+cross-project default, or one it cannot read, as `DIVERGED` and still
+verifies everything else. `iam update` converges the grants when it applies
+a new contract, and `iam destroy` strips this installation's members from
+the project default.
 
 If the project default changes after `iam create`, the grants stay on the
 former default and the new default has none, so new NodePool VMs fail to
 boot until the new default is granted (see the repair below). Finding grants
 on a former default does not depend on the current default: `iam destroy`
-also scans every other service account in the project for this
-installation's unconditional actAs members (one IAM policy read per account)
-and strips them wherever they are. Teardown as a whole still reads the
-current default — see [`iam destroy`](#6-iam-destroy--tear-the-installations-iam-down)
-for how an unreadable default is handled.
+also scans the project's other service accounts — skipping HCP component
+accounts of any installation — for this installation's unconditional actAs
+members (one IAM policy read per account) and strips them wherever they are.
+Teardown as a whole still reads the current default — see
+[`iam destroy`](#6-iam-destroy--tear-the-installations-iam-down) for how an
+unreadable default is handled.
 
 ##### Repairing an existing cluster
 
@@ -144,7 +149,11 @@ osd iam verify <cluster-name>   # the project default grants now MATCH
 
 CAPG retries failed instance creates, so stuck NodePool machines come up once
 the grant propagates. Applying a newer contract with `iam update` also
-converges these grants.
+converges these grants, and so does re-running `iam create` for the same
+infra ID with the cluster's exact pinned release where exact versions are
+accepted (outside production, `--version` takes the exact release; in
+production it takes a `major.minor` line and may select a newer contract,
+whose roles would collide with the installed ones).
 
 #### Choosing an infra ID
 
@@ -278,14 +287,16 @@ account or the project's current Compute Engine default — may still be
 outstanding:
 
 - if reading the standard worker account's IAM policy fails (other than
-  not-found), discovery stops before anything is removed — fix access and
-  re-run;
+  not-found), or the project's current default cannot be read at all,
+  discovery stops before anything is removed — without the default,
+  teardown cannot tell whether one of the component accounts is it. Grant
+  the access (for the default, `compute.projects.get`; enable the Compute
+  Engine API if it is disabled) and re-run;
 - if stripping an actAs grant fails, the accounts holding that grant are
   kept;
-- if the project's current default, or its IAM policy, cannot be read, every
-  component account is kept: any of them may be the default, and grants
-  there are unknown. Grant `compute.projects.get` (or read access to that
-  account) and re-run.
+- if the project default's IAM policy cannot be read, every component
+  account is kept, because grants there are unknown. Restore read access and
+  re-run.
 
 A component account that is the project's current Compute Engine default is
 also kept — other VMs may boot with it — after this installation's grants
@@ -297,13 +308,16 @@ counts only the accounts that will be deleted. Kept accounts are also
 reported in the result (`kept`, including in `-o json`/`-o yaml`), and the
 run exits as failed so the rerun is not missed.
 
-The former-default scan of other project accounts is best-effort: an account
-whose policy cannot be read is listed as unconfirmed and does not keep the
-component accounts. A grant left there refers to a component account this
-run deletes, and IAM never applies a deleted account's bindings to anything
-else, so it grants nothing; remove it manually if it was a former default.
-When no component accounts are left (for example, a rerun that only has
-custom roles to delete), grant discovery is skipped entirely.
+The former-default scan of other project accounts is best-effort. Transient
+read errors are retried briefly; an account whose policy still cannot be read
+is listed as unconfirmed and does not keep the component accounts. A grant
+left there names a component account this run deletes, and IAM never applies
+a deleted account's bindings to a new account of the same name — it grants
+nothing unless that deleted account is undeleted (possible for about 30
+days). Remove it manually if the account was a former default. When no
+component accounts are left (for example, a rerun that only has custom roles
+to delete), grant discovery — including the default lookup — is skipped
+entirely.
 
 Two safety properties are guaranteed:
 
@@ -347,7 +361,7 @@ remains the authority afterwards.
 
 | Status | Meaning | Remediation |
 |---|---|---|
-| `MISSING` | A pinned resource or grant is absent | `iam update` with a new contract converges it; or `iam create` with the same version. Re-applying the already-pinned contract is a no-op — for worker grants missing on the project default, see [Repairing an existing cluster](#repairing-an-existing-cluster) |
+| `MISSING` | A pinned resource or grant is absent | `iam update` with a new contract converges it; or `iam create` with the cluster's exact pinned release (outside production). Re-applying the already-pinned contract with `iam update` is a no-op — for worker grants missing on the project default, see [Repairing an existing cluster](#repairing-an-existing-cluster) |
 | `DIVERGED` | A resource exists with different content than rendered | Manual: reconcile the content in the console, then re-verify. `iam update` refuses to run over divergence |
 | `TOMBSTONE` | A soft-deleted resource holds the pinned name | Manual: deleted names stay reserved by Google; the resource cannot be resurrected. Choose a different infra ID for a new installation |
 | `EXTRA` | A grant exists beyond the pinned expectation | Informational: retention never removes grants. Drop it manually in the console if it is unwanted |

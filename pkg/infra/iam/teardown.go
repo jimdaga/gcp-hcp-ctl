@@ -263,8 +263,7 @@ func stripActAsMembers(ctx context.Context, cloud teardownClient, projectID, acc
 
 // Retention reasons shared by the confirmation and the teardown.
 const (
-	keptAsProjectDefault  = "it is the project's default Compute Engine service account; deleting it would leave VMs that rely on the default without their identity. Change the project default, then re-run iam destroy"
-	keptForUnknownDefault = "the project's default Compute Engine service account could not be read and may be one of this installation's accounts; grant compute.projects.get and re-run iam destroy"
+	keptAsProjectDefault = "it is the project's default Compute Engine service account; deleting it would leave VMs that rely on the default without their identity. Change the project default, then re-run iam destroy"
 )
 
 // KeptAccounts returns the component accounts teardown keeps regardless of
@@ -272,16 +271,14 @@ const (
 // the teardown both use these rules, so what the operator confirms is what
 // runs:
 //   - the project's current Compute Engine default is never deleted;
-//   - when the default could not be read, any component account may be it,
-//     so all are kept;
 //   - when a known grant target's policy could not be read, this
 //     installation's grants there are unknown, so all are kept.
+//
+// An unreadable default stops discovery before teardown starts, so it never
+// reaches these rules.
 func (m *TeardownManifest) KeptAccounts() []KeptResource {
 	keepAll := ""
-	switch {
-	case m.DefaultComputeUnknown:
-		keepAll = keptForUnknownDefault
-	case len(m.UnreadableGrantTargets) > 0:
+	if len(m.UnreadableGrantTargets) > 0 {
 		keepAll = fmt.Sprintf("the IAM policy of %s could not be read, so actAs grants this installation may hold there cannot be found once its accounts are deleted; restore read access and re-run iam destroy", strings.Join(m.UnreadableGrantTargets, ", "))
 	}
 	var kept []KeptResource

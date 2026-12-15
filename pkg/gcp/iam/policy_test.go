@@ -185,3 +185,43 @@ func TestGetDefaultComputeServiceAccount(t *testing.T) {
 		})
 	}
 }
+
+// TestSetServiceAccountIAMPolicyWritesVersion3 checks a policy read without a
+// version (a policy that has never held conditions) is written back at
+// version 3, so the write never downgrades conditional bindings.
+func TestSetServiceAccountIAMPolicyWritesVersion3(t *testing.T) {
+	const resource = "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com"
+	var written *iam.Policy
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/" + resource + ":getIamPolicy":
+			if _, err := fmt.Fprint(w, `{"etag":"BwAbc","bindings":[{"role":"roles/iam.serviceAccountUser","members":["user:ops@example.com"]}]}`); err != nil {
+				t.Errorf("writing getIamPolicy response: %v", err)
+			}
+		case "/v1/" + resource + ":setIamPolicy":
+			var request iam.SetIamPolicyRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("decoding setIamPolicy: %v", err)
+			}
+			written = request.Policy
+			if _, err := fmt.Fprint(w, `{}`); err != nil {
+				t.Errorf("writing setIamPolicy response: %v", err)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(context.Background(), "test-project", option.WithEndpoint(server.URL), option.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AddServiceAccountIAMRoles(t.Context(), resource, "serviceAccount:sa@test-project.iam.gserviceaccount.com", []string{"roles/iam.serviceAccountUser"}); err != nil {
+		t.Fatal(err)
+	}
+	if written == nil || written.Version != 3 {
+		t.Fatalf("written policy = %+v, want version 3", written)
+	}
+}

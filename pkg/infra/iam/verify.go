@@ -291,28 +291,31 @@ func (o *VerifyOptions) verifyConfiguration(ctx context.Context, cluster *gcpv1.
 		}
 	}
 
-	// Render the expectation from every verified application. Each template is
-	// re-fetched and its exact name/UID/digest pin verified, so a catalog that
-	// no longer serves what the cluster asserts fails instead of verifying
-	// against different content.
 	// NodePool VMs boot with the project's Compute Engine default account;
 	// when it is not the contract worker account, the worker grants are
-	// expected on it as well.
+	// expected on it as well. A default that cannot be read or belongs to
+	// another project is reported as drift and left out of the expectation,
+	// so the rest of the report is still produced.
+	var defaultFinding *GrantVerification
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("reading the project's default Compute Engine service account: %w", err)
-	}
-	// A cross-project default cannot be granted (iam create refuses it), so
-	// it is reported as drift rather than rendered into the expectation:
-	// NodePool VMs boot with it and nodepool-mgmt has no actAs there.
-	var crossProjectDefault *GrantVerification
-	if defaultCompute != "" && defaultCompute != worker && !plan.ServiceAccountInProject(defaultCompute, o.ProjectID, projectNumber) {
-		crossProjectDefault = &GrantVerification{
+	switch {
+	case err != nil:
+		defaultFinding = &GrantVerification{
+			Role: workerActAsRole, On: "project default Compute Engine service account", Status: StatusDiverged,
+			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); worker grants on it are unverified — grant compute.projects.get to verify them", err),
+		}
+		defaultCompute = ""
+	case defaultCompute != "" && defaultCompute != worker && !plan.ServiceAccountInProject(defaultCompute, o.ProjectID, projectNumber):
+		defaultFinding = &GrantVerification{
 			Role: workerActAsRole, On: defaultCompute, Status: StatusDiverged,
 			Detail: fmt.Sprintf("the project's default Compute Engine service account belongs to another project; NodePool VMs boot with it but the worker grants cannot be applied there — set the project default to an account in project %s", o.ProjectID),
 		}
 		defaultCompute = ""
 	}
+	// Render the expectation from every verified application. Each template is
+	// re-fetched and its exact name/UID/digest pin verified, so a catalog that
+	// no longer serves what the cluster asserts fails instead of verifying
+	// against different content.
 	renders, err := renderPinned(ctx, templates, plan.Input{
 		ProjectID:                    o.ProjectID,
 		ProjectNumber:                projectNumber,
@@ -346,8 +349,8 @@ func (o *VerifyOptions) verifyConfiguration(ctx context.Context, cluster *gcpv1.
 	o.checkAccounts(ctx, verification, cloud, expected)
 	o.checkFederation(ctx, verification, cloud, expected)
 	o.checkGrants(ctx, verification, cloud, expected, worker)
-	if crossProjectDefault != nil {
-		verification.Grants = append(verification.Grants, *crossProjectDefault)
+	if defaultFinding != nil {
+		verification.Grants = append(verification.Grants, *defaultFinding)
 	}
 	o.checkWiring(verification, cluster, expected, projectNumber)
 	verification.InSync = verification.DriftCount() == 0
@@ -717,7 +720,7 @@ func (o *VerifyOptions) checkWorkerGrants(ctx context.Context, verification *Ver
 		if err != nil {
 			verification.Grants = append(verification.Grants, GrantVerification{
 				On: account, Status: StatusDiverged,
-				Detail: fmt.Sprintf("reading worker service-account IAM policy: %v", err),
+				Detail: fmt.Sprintf("reading service-account IAM policy: %v", err),
 			})
 			continue
 		}
