@@ -59,6 +59,7 @@ func TestAddServiceAccountIAMRolesPreservesConditions(t *testing.T) {
 	const resource = "projects/test-project/serviceAccounts/123456789-legacy@developer.gserviceaccount.com"
 	const role = "roles/iam.serviceAccountUser"
 	const member = "serviceAccount:abc-nodepool-mgmt@test-project.iam.gserviceaccount.com"
+	const expression = `request.time.getHours("UTC") < 17`
 	var written *iam.Policy
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -67,14 +68,18 @@ func TestAddServiceAccountIAMRolesPreservesConditions(t *testing.T) {
 			if got := r.URL.Query().Get("options.requestedPolicyVersion"); got != "3" {
 				t.Errorf("getIamPolicy requested policy version %q, want 3", got)
 			}
-			fmt.Fprint(w, `{"version":3,"etag":"BwXyz123","bindings":[{"role":"roles/iam.serviceAccountUser","members":["user:ops@example.com"],"condition":{"title":"business-hours","expression":"request.time.getHours(\"UTC\") < 17"}}]}`)
+			if _, err := fmt.Fprint(w, `{"version":3,"etag":"BwXyz123","bindings":[{"role":"roles/iam.serviceAccountUser","members":["user:ops@example.com"],"condition":{"title":"business-hours","expression":"request.time.getHours(\"UTC\") < 17"}}]}`); err != nil {
+				t.Errorf("writing getIamPolicy response: %v", err)
+			}
 		case r.URL.Path == "/v1/"+resource+":setIamPolicy":
 			var request iam.SetIamPolicyRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				t.Errorf("decoding setIamPolicy: %v", err)
 			}
 			written = request.Policy
-			fmt.Fprint(w, `{}`)
+			if _, err := fmt.Fprint(w, `{}`); err != nil {
+				t.Errorf("writing setIamPolicy response: %v", err)
+			}
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 			w.WriteHeader(http.StatusNotFound)
@@ -106,7 +111,7 @@ func TestAddServiceAccountIAMRolesPreservesConditions(t *testing.T) {
 		t.Fatalf("bindings = %+v, want the conditional binding plus a new unconditional one", written.Bindings)
 	}
 	conditional, unconditional := written.Bindings[0], written.Bindings[1]
-	if conditional.Condition == nil || conditional.Condition.Title != "business-hours" ||
+	if conditional.Condition == nil || conditional.Condition.Title != "business-hours" || conditional.Condition.Expression != expression ||
 		len(conditional.Members) != 1 || conditional.Members[0] != "user:ops@example.com" {
 		t.Errorf("conditional binding changed: %+v", conditional)
 	}
