@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	cloudresourcemanager "google.golang.org/api/cloudresourcemanager/v1"
 	iamv1 "google.golang.org/api/iam/v1"
 )
@@ -291,6 +292,15 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 			Kind:   "defaultComputeServiceAccount",
 			ID:     "unknown",
 			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the project's listed accounts were still checked, but if the default lives outside this project, remove this installation's actAs members from it manually", err),
+		})
+	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount && !plan.ServiceAccountInProject(defaultCompute, projectID, manifest.ProjectNumber):
+		// iam create refuses cross-project defaults, so no installation
+		// grant was ever written there; it is reported, not inspected.
+		manifest.DefaultComputeServiceAccount = defaultCompute
+		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+			Kind:   "defaultComputeServiceAccount",
+			ID:     defaultCompute,
+			Detail: "the project's default Compute Engine service account belongs to another project; iam create never grants on cross-project defaults, so it is not inspected",
 		})
 	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount:
 		manifest.DefaultComputeServiceAccount = defaultCompute

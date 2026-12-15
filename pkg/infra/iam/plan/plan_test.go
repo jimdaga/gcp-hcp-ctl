@@ -508,3 +508,37 @@ func TestBuildProjectDefaultComputeAccount(t *testing.T) {
 		})
 	}
 }
+
+// TestServiceAccountInProject checks the ownership rule worker grants rely
+// on: they address accounts as projects/PROJECT_ID/serviceAccounts/EMAIL.
+func TestServiceAccountInProject(t *testing.T) {
+	for _, tc := range []struct {
+		email string
+		want  bool
+	}{
+		{"123456789-compute@developer.gserviceaccount.com", true},
+		{legacyDefault, true},
+		{"custom@my-project.iam.gserviceaccount.com", true},
+		{"987654321-compute@developer.gserviceaccount.com", false},
+		{"custom@other-project.iam.gserviceaccount.com", false},
+		{"custom@my-project-2.iam.gserviceaccount.com", false},
+		{"1234567890-compute@developer.gserviceaccount.com", false},
+		{"no-at-sign", false},
+	} {
+		if got := ServiceAccountInProject(tc.email, "my-project", "123456789"); got != tc.want {
+			t.Errorf("ServiceAccountInProject(%q) = %v, want %v", tc.email, got, tc.want)
+		}
+	}
+}
+
+// TestBuildRejectsCrossProjectDefault checks a project default owned by
+// another project fails planning: worker grants cannot address it.
+func TestBuildRejectsCrossProjectDefault(t *testing.T) {
+	for _, email := range []string{"custom@other-project.iam.gserviceaccount.com", "987654321-compute@developer.gserviceaccount.com"} {
+		input := goldenInput()
+		input.DefaultComputeServiceAccount = email
+		if _, err := Build(loadBaseline(t).Spec, input); err == nil || !strings.Contains(err.Error(), "belongs to another project") {
+			t.Errorf("%s: err = %v, want cross-project rejection", email, err)
+		}
+	}
+}

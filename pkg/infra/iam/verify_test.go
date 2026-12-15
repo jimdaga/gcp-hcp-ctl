@@ -833,3 +833,35 @@ func TestVerifyProjectDefaultCompute(t *testing.T) {
 		}
 	})
 }
+
+// TestVerifyReportsCrossProjectDefault checks verification reports a
+// cross-project project default as drift instead of failing or reading it
+// through the wrong project's resource path.
+func TestVerifyReportsCrossProjectDefault(t *testing.T) {
+	const crossProject = "custom-default@other-project.iam.gserviceaccount.com"
+	cluster, templates, rendered := verifyFixture(t)
+	cloud := inSyncCloud(t, rendered)
+	cloud.defaultCompute = crossProject
+	verification, err := runVerify(t, cluster, templates, cloud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verification.InSync {
+		t.Fatal("verification is in sync, want the cross-project default reported")
+	}
+	found := false
+	for _, grant := range verification.Grants {
+		if grant.On == crossProject {
+			if grant.Status != StatusDiverged || !strings.Contains(grant.Detail, "another project") {
+				t.Fatalf("finding = %+v, want diverged with the cross-project detail", grant)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("grants = %+v, want a finding on %s", verification.Grants, crossProject)
+	}
+	if _, read := cloud.accountPolicies["projects/test-project/serviceAccounts/"+crossProject]; read {
+		t.Fatal("unexpected policy for the cross-project default")
+	}
+}

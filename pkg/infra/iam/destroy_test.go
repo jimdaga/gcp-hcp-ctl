@@ -863,3 +863,37 @@ func policyHasMember(policy *iamv1.Policy, member string) bool {
 	}
 	return false
 }
+
+// TestTeardownCrossProjectDefault checks a cross-project project default is
+// reported but never inspected through the customer project's resource path,
+// and does not keep the component accounts: iam create never grants there.
+func TestTeardownCrossProjectDefault(t *testing.T) {
+	const crossProject = "custom-default@other-project.iam.gserviceaccount.com"
+	cloud, rendered := newFakeTeardownCloud(t)
+	cloud.defaultCompute = crossProject
+	wrongPath := "projects/test-project/serviceAccounts/" + crossProject
+	cloud.accountPolicyErrs = map[string]error{wrongPath: &googleapi.Error{Code: 404, Message: "not found"}}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.UnreadableSharedAccounts) != 0 || len(manifest.SharedAccountGrants) != 0 {
+		t.Fatalf("cross-project default was inspected: unreadable=%v grants=%+v", manifest.UnreadableSharedAccounts, manifest.SharedAccountGrants)
+	}
+	found := false
+	for _, resource := range manifest.Unconfirmed {
+		if resource.ID == crossProject && strings.Contains(resource.Detail, "another project") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unconfirmed = %+v, want the cross-project default reported", manifest.Unconfirmed)
+	}
+	if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+		t.Fatalf("teardown failed: %v", err)
+	}
+	if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts) {
+		t.Fatalf("deleted = %v, want every component account", cloud.deletedAccounts)
+	}
+}

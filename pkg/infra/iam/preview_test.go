@@ -819,3 +819,19 @@ func TestPreviewProjectDefaultCompute(t *testing.T) {
 		}
 	})
 }
+
+// TestPreviewRejectsCrossProjectDefault checks preflight refuses a project
+// default owned by another project before any resource is planned or
+// created.
+func TestPreviewRejectsCrossProjectDefault(t *testing.T) {
+	server, _ := previewCatalog(t, false)
+	cloud := baselineCloud(t)
+	cloud.defaultCompute = "custom-default@other-project.iam.gserviceaccount.com"
+	preview, err := runPreview(t, server, cloud, fakeServiceChecker{})
+	if err == nil || !strings.Contains(err.Error(), "belongs to another project") {
+		t.Fatalf("err = %v, want cross-project rejection", err)
+	}
+	if preview != nil {
+		t.Fatalf("preview = %+v, want none: nothing may be applied", preview)
+	}
+}

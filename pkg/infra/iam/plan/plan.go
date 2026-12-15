@@ -439,8 +439,13 @@ func validateInput(input Input) error {
 	if want := fmt.Sprintf("%s-compute@developer.gserviceaccount.com", input.ProjectNumber); input.WorkerServiceAccount != want {
 		return fmt.Errorf("worker service account must be the exact default Compute account %s", want)
 	}
-	if input.DefaultComputeServiceAccount != "" && !serviceAccountEmailPattern.MatchString(input.DefaultComputeServiceAccount) {
-		return fmt.Errorf("default Compute Engine service account %q is not a valid service-account email", input.DefaultComputeServiceAccount)
+	if input.DefaultComputeServiceAccount != "" {
+		if !serviceAccountEmailPattern.MatchString(input.DefaultComputeServiceAccount) {
+			return fmt.Errorf("default Compute Engine service account %q is not a valid service-account email", input.DefaultComputeServiceAccount)
+		}
+		if !ServiceAccountInProject(input.DefaultComputeServiceAccount, input.ProjectID, input.ProjectNumber) {
+			return fmt.Errorf("the project's default Compute Engine service account %s belongs to another project; cross-project defaults are not supported (worker grants address accounts in project %s) — set the project default to an account in this project", input.DefaultComputeServiceAccount, input.ProjectID)
+		}
 	}
 	issuer, err := url.Parse(input.OIDCIssuerURL)
 	if err != nil || issuer.Scheme != "https" || issuer.Hostname() == "" {
@@ -487,4 +492,23 @@ func sortedCopy(in []string) []string {
 	copy(out, in)
 	sort.Strings(out)
 	return out
+}
+
+// ServiceAccountInProject reports whether email names a service account
+// owned by the project: a Google-managed PROJECT_NUMBER-*@developer account
+// or a user-managed account in the project's iam.gserviceaccount.com domain.
+// Worker grants address accounts as projects/PROJECT_ID/serviceAccounts/EMAIL,
+// which is only valid for accounts the project owns.
+func ServiceAccountInProject(email, projectID, projectNumber string) bool {
+	local, domain, found := strings.Cut(email, "@")
+	if !found {
+		return false
+	}
+	switch domain {
+	case projectID + ".iam.gserviceaccount.com":
+		return true
+	case "developer.gserviceaccount.com":
+		return projectNumber != "" && strings.HasPrefix(local, projectNumber+"-")
+	}
+	return false
 }

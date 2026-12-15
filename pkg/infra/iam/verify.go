@@ -302,6 +302,17 @@ func (o *VerifyOptions) verifyConfiguration(ctx context.Context, cluster *gcpv1.
 	if err != nil {
 		return nil, fmt.Errorf("reading the project's default Compute Engine service account: %w", err)
 	}
+	// A cross-project default cannot be granted (iam create refuses it), so
+	// it is reported as drift rather than rendered into the expectation:
+	// NodePool VMs boot with it and nodepool-mgmt has no actAs there.
+	var crossProjectDefault *GrantVerification
+	if defaultCompute != "" && defaultCompute != worker && !plan.ServiceAccountInProject(defaultCompute, o.ProjectID, projectNumber) {
+		crossProjectDefault = &GrantVerification{
+			Role: workerActAsRole, On: defaultCompute, Status: StatusDiverged,
+			Detail: fmt.Sprintf("the project's default Compute Engine service account belongs to another project; NodePool VMs boot with it but the worker grants cannot be applied there — set the project default to an account in project %s", o.ProjectID),
+		}
+		defaultCompute = ""
+	}
 	renders, err := renderPinned(ctx, templates, plan.Input{
 		ProjectID:                    o.ProjectID,
 		ProjectNumber:                projectNumber,
@@ -335,6 +346,9 @@ func (o *VerifyOptions) verifyConfiguration(ctx context.Context, cluster *gcpv1.
 	o.checkAccounts(ctx, verification, cloud, expected)
 	o.checkFederation(ctx, verification, cloud, expected)
 	o.checkGrants(ctx, verification, cloud, expected, worker)
+	if crossProjectDefault != nil {
+		verification.Grants = append(verification.Grants, *crossProjectDefault)
+	}
 	o.checkWiring(verification, cluster, expected, projectNumber)
 	verification.InSync = verification.DriftCount() == 0
 	return verification, nil
