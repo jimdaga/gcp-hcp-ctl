@@ -172,8 +172,10 @@ func stripActAsMembers(ctx context.Context, cloud teardownClient, projectID, acc
 	}
 	var removed []RemovedResource
 	changed := false
+	bindings := policy.Bindings[:0]
 	for _, binding := range policy.Bindings {
 		if binding.Role != workerActAsRole {
+			bindings = append(bindings, binding)
 			continue
 		}
 		kept := binding.Members[:0]
@@ -186,7 +188,14 @@ func stripActAsMembers(ctx context.Context, cloud teardownClient, projectID, acc
 			kept = append(kept, member)
 		}
 		binding.Members = kept
+		// A binding left without members is dropped rather than written
+		// back empty; bindings that keep members — including other
+		// principals' conditional bindings — are written back unchanged.
+		if len(kept) > 0 {
+			bindings = append(bindings, binding)
+		}
 	}
+	policy.Bindings = bindings
 	if !changed {
 		return nil, nil
 	}

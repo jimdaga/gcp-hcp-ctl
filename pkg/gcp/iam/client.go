@@ -311,13 +311,25 @@ func (c *Client) DeleteServiceAccount(ctx context.Context, resource string) erro
 	return err
 }
 
-// GetServiceAccountIAMPolicy retrieves the IAM policy for a service account.
+// conditionalPolicyVersion is the IAM policy version that carries role
+// binding conditions. Reads must request it so conditional bindings come back
+// intact; writes must declare it so they are preserved.
+const conditionalPolicyVersion = 3
+
+// GetServiceAccountIAMPolicy retrieves the IAM policy for a service account
+// at version 3, so conditional role bindings are returned unmodified and can
+// round-trip through a read-modify-write. The returned etag guards the write.
 func (c *Client) GetServiceAccountIAMPolicy(ctx context.Context, resource string) (*iam.Policy, error) {
-	return c.iamService.Projects.ServiceAccounts.GetIamPolicy(resource).Context(ctx).Do()
+	return c.iamService.Projects.ServiceAccounts.GetIamPolicy(resource).
+		OptionsRequestedPolicyVersion(conditionalPolicyVersion).Context(ctx).Do()
 }
 
-// SetServiceAccountIAMPolicy sets the IAM policy for a service account.
+// SetServiceAccountIAMPolicy sets the IAM policy for a service account. The
+// policy is written at version 3 so conditional bindings read through
+// GetServiceAccountIAMPolicy are preserved; the policy's etag, carried from
+// the read, makes a concurrent modification fail instead of being lost.
 func (c *Client) SetServiceAccountIAMPolicy(ctx context.Context, resource string, policy *iam.Policy) error {
+	policy.Version = conditionalPolicyVersion
 	_, err := c.iamService.Projects.ServiceAccounts.SetIamPolicy(
 		resource, &iam.SetIamPolicyRequest{Policy: policy},
 	).Context(ctx).Do()
@@ -499,7 +511,10 @@ func RemoveProjectPolicyMember(policy *cloudresourcemanager.Policy, role, member
 // Returns true if the member was added, false if it already existed.
 func AddServiceAccountPolicyMember(policy *iam.Policy, role, member string) bool {
 	for _, binding := range policy.Bindings {
-		if binding.Role == role {
+		// Only an unconditional binding grants the role outright. Joining a
+		// conditional binding would make the grant depend on someone else's
+		// condition and alter what that binding means.
+		if binding.Role == role && !serviceAccountBindingConditional(binding) {
 			for _, existing := range binding.Members {
 				if existing == member {
 					return false
@@ -514,6 +529,12 @@ func AddServiceAccountPolicyMember(policy *iam.Policy, role, member string) bool
 		Members: []string{member},
 	})
 	return true
+}
+
+// serviceAccountBindingConditional reports whether a binding grants its role
+// only under a condition.
+func serviceAccountBindingConditional(binding *iam.Binding) bool {
+	return binding.Condition != nil && binding.Condition.Expression != ""
 }
 
 // ============================================================================

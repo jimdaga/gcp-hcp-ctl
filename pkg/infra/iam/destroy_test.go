@@ -547,3 +547,50 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		}
 	})
 }
+
+// TestTeardownPreservesConditionalBindings checks stripping this
+// installation's actAs member leaves other principals' conditional bindings
+// on the same role intact and drops only bindings left without members.
+func TestTeardownPreservesConditionalBindings(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	workerResource := "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com"
+	mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+	conditional := &iamv1.Binding{
+		Role:      workerActAsRole,
+		Members:   []string{"user:ops@example.com"},
+		Condition: &iamv1.Expr{Title: "business-hours", Expression: `request.time.getHours("UTC") < 17`},
+	}
+	cloud.accountPolicies[workerResource] = &iamv1.Policy{
+		Etag: "BwXyz123",
+		Bindings: []*iamv1.Binding{
+			conditional,
+			{Role: workerActAsRole, Members: []string{mine}},
+			{Role: "roles/iam.serviceAccountTokenCreator", Members: []string{"user:other@example.com"}},
+		},
+	}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	written := cloud.setPolicies[workerResource]
+	if written == nil {
+		t.Fatal("worker policy was not rewritten")
+	}
+	if written.Etag != "BwXyz123" {
+		t.Errorf("etag = %q, want the read etag carried to the write", written.Etag)
+	}
+	if len(written.Bindings) != 2 {
+		t.Fatalf("bindings = %+v, want the conditional and the unrelated binding only", written.Bindings)
+	}
+	kept := written.Bindings[0]
+	if kept.Condition == nil || kept.Condition.Title != "business-hours" || len(kept.Members) != 1 || kept.Members[0] != "user:ops@example.com" {
+		t.Errorf("conditional binding changed: %+v", kept)
+	}
+	if other := written.Bindings[1]; other.Role != "roles/iam.serviceAccountTokenCreator" || len(other.Members) != 1 {
+		t.Errorf("unrelated binding changed: %+v", other)
+	}
+}
