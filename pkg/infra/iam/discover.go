@@ -123,6 +123,11 @@ type TeardownManifest struct {
 	// rerun cannot find them. Unreadable unrelated accounts from the
 	// best-effort former-default scan are only reported as unconfirmed.
 	UnreadableGrantTargets []string `json:"unreadableGrantTargets,omitempty"`
+	// DefaultComputeUnknown records that the project's Compute Engine
+	// default could not be read. Any component account may be the default,
+	// which teardown must never delete, so every component account is kept
+	// while the cleanup that does not depend on the default proceeds.
+	DefaultComputeUnknown bool `json:"defaultComputeUnknown,omitempty"`
 	// Unconfirmed are resources whose names resemble this installation's
 	// namespace but whose recorded identity does not prove ownership; they
 	// are reported for manual inspection and never removed.
@@ -376,14 +381,12 @@ func hexEncodeInfraID(infraID string) string {
 
 // discoverGrants finds this installation's actAs members on the shared
 // accounts it may have granted. Two known grant targets gate the teardown:
-// the standard worker account and the project's current Compute Engine
-// default. Failing to read the worker policy or the default itself stops
-// discovery before anything is removed — without the default, teardown
-// cannot tell whether one of the component accounts is it — while an
-// unreadable default policy keeps the component accounts. A best-effort scan
-// of the other listed project accounts then picks up grants left on a
-// former default after the project default changed; a read failure there is
-// only reported.
+// the standard worker account (an unreadable policy stops discovery before
+// anything is removed) and the project's current Compute Engine default
+// (an unreadable default, or default policy, keeps every component account
+// while the rest of the teardown proceeds). A best-effort scan of the other
+// listed project accounts then picks up grants left on a former default
+// after the project default changed; a read failure there is only reported.
 func discoverGrants(ctx context.Context, cloud discoverClient, manifest *TeardownManifest, accounts []*iamv1.ServiceAccount, accountSet map[string]bool) error {
 	projectID := manifest.ProjectID
 	// The shared worker account: strip only this installation's members.
@@ -410,7 +413,13 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 		defaultCompute, err = "", nil
 	}
 	if err != nil {
-		return fmt.Errorf("reading the project's default Compute Engine service account: %w — teardown needs it to tell whether one of this installation's service accounts is the project default; grant compute.projects.get (for example roles/compute.viewer), enable the Compute Engine API if it is disabled, and re-run (nothing was removed)", err)
+		manifest.DefaultComputeUnknown = true
+		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+			Kind:   "defaultComputeServiceAccount",
+			ID:     "unknown",
+			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the installation's service accounts are kept because any of them may be the default — grant compute.projects.get (for example roles/compute.viewer), enable the Compute Engine API if it is disabled, and re-run", err),
+		})
+		defaultCompute = ""
 	}
 	switch {
 	case defaultCompute == "" || defaultCompute == manifest.WorkerServiceAccount:
@@ -438,17 +447,15 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 		}
 	}
 
-	// Best-effort scan for grants left on a former project default. Accounts
-	// carrying any installation's ownership stamp are skipped: they are HCP
-	// component accounts, never a Compute default the CLI granted on, and a
-	// project with many installations would otherwise spend a policy read on
-	// each of them.
+	// Best-effort scan for grants left on a former project default. Any
+	// in-project account can have been the default — including another
+	// installation's component account — so every listed account is read
+	// except this installation's own (deleted below, taking their policies
+	// with them), the worker account and the current default (both handled
+	// above). Only this installation's members are ever stripped.
 	var emails []string
 	for _, account := range accounts {
 		if accountSet[account.Email] || account.Email == manifest.WorkerServiceAccount || account.Email == manifest.DefaultComputeServiceAccount {
-			continue
-		}
-		if stampedInstallation(account.Description, accountOwnershipStamp) != "" {
 			continue
 		}
 		emails = append(emails, account.Email)

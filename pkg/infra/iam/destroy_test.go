@@ -573,36 +573,47 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		}
 	})
 
-	t.Run("When the project default cannot be read it should stop before removing anything and complete on rerun", func(t *testing.T) {
+	t.Run("When the project default cannot be read it should keep every component account and complete on rerun", func(t *testing.T) {
 		cloud, rendered := newFakeTeardownCloud(t)
 		// The real default is a component account, but the lookup fails.
 		actualDefault := rendered.ServiceAccounts[1].Email
 		cloud.defaultComputeErr = &googleapi.Error{Code: 403, Message: "compute.projects.get denied"}
 
-		if _, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID); err == nil || !strings.Contains(err.Error(), "compute.projects.get") || !strings.Contains(err.Error(), "nothing was removed") {
-			t.Fatalf("err = %v, want discovery to stop with the compute.projects.get remedy", err)
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatalf("an unreadable default must not stop discovery: %v", err)
 		}
-		if len(cloud.deletedAccounts) != 0 || len(cloud.deletedRoles) != 0 || len(cloud.deletedPools) != 0 || len(cloud.setPolicies) != 0 {
-			t.Fatalf("something was removed: accounts=%v roles=%v pools=%v policies=%v", cloud.deletedAccounts, cloud.deletedRoles, cloud.deletedPools, cloud.setPolicies)
+		if !manifest.DefaultComputeUnknown || len(manifest.DeletableServiceAccounts()) != 0 {
+			t.Fatalf("unknown=%v deletable=%v, want every account kept", manifest.DefaultComputeUnknown, manifest.DeletableServiceAccounts())
+		}
+		result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+		if err == nil || !strings.Contains(err.Error(), "compute.projects.get") {
+			t.Fatalf("err = %v, want teardown to report the unknown default", err)
+		}
+		if len(cloud.deletedAccounts) != 0 || len(result.Kept) != len(rendered.ServiceAccounts) {
+			t.Fatalf("deleted=%v kept=%+v, want every component account kept", cloud.deletedAccounts, result.Kept)
+		}
+		if len(cloud.deletedRoles) != len(rendered.CustomRoles) || len(cloud.deletedPools) != 1 || policyHasMember(cloud.accountPolicies["projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com"], "serviceAccount:"+rendered.ServiceAccounts[0].Email) {
+			t.Fatalf("the cleanup that does not depend on the default must proceed: roles=%v pools=%v", cloud.deletedRoles, cloud.deletedPools)
 		}
 
 		// Rerun once the default can be read: only the actual default is
-		// kept; everything else is removed.
+		// kept; every other component account is deleted.
 		cloud.defaultComputeErr = nil
 		cloud.defaultCompute = actualDefault
-		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		manifest, err = DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+		result, err = RunTeardown(t.Context(), cloud, manifest, logr.Discard())
 		if err == nil || !strings.Contains(err.Error(), actualDefault) {
 			t.Fatalf("err = %v, want the kept project default reported", err)
 		}
 		if len(result.Kept) != 1 || result.Kept[0].ID != actualDefault {
 			t.Fatalf("kept = %+v, want only the actual default %s", result.Kept, actualDefault)
 		}
-		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts)-1 || len(cloud.deletedRoles) != len(rendered.CustomRoles) {
-			t.Fatalf("deleted accounts=%v roles=%v, want everything but the default", cloud.deletedAccounts, cloud.deletedRoles)
+		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts)-1 {
+			t.Fatalf("deleted = %v, want every component account except the default", cloud.deletedAccounts)
 		}
 	})
 }
@@ -772,10 +783,9 @@ func TestTeardownRolesOnlyRetry(t *testing.T) {
 	if len(manifest.ServiceAccounts) != 0 || len(manifest.Roles) != len(rendered.CustomRoles) {
 		t.Fatalf("manifest accounts=%v roles=%v, want roles only", manifest.ServiceAccounts, manifest.Roles)
 	}
-	// Discovery succeeding despite the failing default lookup proves grant
-	// discovery was skipped: a lookup failure would otherwise stop it.
-	if len(manifest.Unconfirmed) != 0 || len(manifest.SharedAccountGrants) != 0 {
-		t.Fatalf("grant discovery ran without component accounts: unconfirmed=%+v grants=%+v", manifest.Unconfirmed, manifest.SharedAccountGrants)
+	// A failing default lookup would otherwise be recorded as unknown.
+	if manifest.DefaultComputeUnknown || len(manifest.Unconfirmed) != 0 || len(manifest.SharedAccountGrants) != 0 {
+		t.Fatalf("grant discovery ran without component accounts: unknown=%v unconfirmed=%+v grants=%+v", manifest.DefaultComputeUnknown, manifest.Unconfirmed, manifest.SharedAccountGrants)
 	}
 	result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
 	if err != nil {
@@ -1071,8 +1081,9 @@ func TestTeardownCrossProjectDefault(t *testing.T) {
 }
 
 // TestTeardownScanBehavior checks the best-effort former-default scan: a
-// listed current default is read once and appears once, other installations'
-// stamped component accounts are not read, and a transient read error is
+// listed current default is read once and appears once, another
+// installation's component account that was a former default is scanned and
+// only this installation's member is stripped, and a transient read error is
 // retried instead of becoming an unconfirmed finding.
 func TestTeardownScanBehavior(t *testing.T) {
 	t.Run("When the current default is listed it should be read and reported once", func(t *testing.T) {
@@ -1098,26 +1109,37 @@ func TestTeardownScanBehavior(t *testing.T) {
 		}
 	})
 
-	t.Run("When another installation's component account is listed it should not be read", func(t *testing.T) {
+	t.Run("When another installation's component account was the former default it should strip only this installation's member", func(t *testing.T) {
 		cloud, rendered := newFakeTeardownCloud(t)
+		// The project default was once a sibling installation's component
+		// account, so iam create granted on it; the default has since moved.
 		const sibling = "xyz-nodepool-mgmt@test-project.iam.gserviceaccount.com"
 		cloud.accounts = append(cloud.accounts, &iamv1.ServiceAccount{
 			Email: sibling, UniqueId: "sibling-np",
 			Description: "OpenShift Hosted Control Plane installation xyz component nodepool-mgmt",
 		})
 		resource := "projects/test-project/serviceAccounts/" + sibling
-		cloud.accountPolicyErrs = map[string]error{resource: &googleapi.Error{Code: 403, Message: "read of a sibling installation's account"}}
+		mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+		unrelated := "user:ops@example.com"
+		cloud.accountPolicies[resource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{Role: workerActAsRole, Members: []string{mine, unrelated}}}}
 
 		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cloud.policyReads[resource] != 0 {
-			t.Fatalf("read the sibling installation's account %d time(s)", cloud.policyReads[resource])
+		if got := sharedMembers(manifest, sibling); len(got) != 1 || got[0] != mine {
+			t.Fatalf("sibling former default members = %v, want only %s", got, mine)
 		}
-		for _, resource := range manifest.Unconfirmed {
-			if resource.ID == sibling {
-				t.Fatalf("sibling account reported unconfirmed: %+v", resource)
+		if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+		written := cloud.accountPolicies[resource]
+		if policyHasMember(written, mine) || !policyHasMember(written, unrelated) {
+			t.Fatalf("sibling policy = %+v, want only %s stripped", written, mine)
+		}
+		for _, deleted := range cloud.deletedAccounts {
+			if deleted == sibling {
+				t.Fatal("deleted the sibling installation's account")
 			}
 		}
 	})

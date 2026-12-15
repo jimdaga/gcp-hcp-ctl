@@ -123,10 +123,10 @@ If the project default changes after `iam create`, the grants stay on the
 former default and the new default has none, so new NodePool VMs fail to
 boot until the new default is granted (see the repair below). Finding grants
 on a former default does not depend on the current default: `iam destroy`
-also scans the project's other service accounts — skipping HCP component
-accounts of any installation, which are never expected to be a project
-default — for this installation's unconditional actAs members (one IAM
-policy read per account) and strips them wherever they are.
+also scans the project's other service accounts — including other
+installations' component accounts, since any in-project account can have
+been the default — for this installation's unconditional actAs members (one
+IAM policy read per account) and strips them wherever they are.
 Teardown as a whole still reads the current default — see
 [`iam destroy`](#6-iam-destroy--tear-the-installations-iam-down) for how an
 unreadable default is handled.
@@ -293,18 +293,22 @@ account or the project's current Compute Engine default — may still be
 outstanding:
 
 - if reading the standard worker account's IAM policy fails (other than
-  not-found), or the project's current default cannot be read at all,
-  discovery stops before anything is removed — without the default,
-  teardown cannot tell whether one of the component accounts is it. Both
-  reads are retried briefly on transient errors first. Grant the access (for
-  the default, `compute.projects.get`; enable the Compute Engine API if it is
-  disabled) and re-run. A project that reports *no* default is not an error
-  here: no component account can be the default, so teardown proceeds;
-- if stripping an actAs grant fails, the accounts holding that grant are
-  kept;
+  not-found), discovery stops before anything is removed — fix access and
+  re-run;
+- if the project's current default cannot be read, every component account
+  is kept, because any of them may be the default; the cleanup that does not
+  depend on the default (project bindings, known grants, pools, roles) still
+  runs. Grant `compute.projects.get` (or enable the Compute Engine API if it
+  is disabled) and re-run to remove the accounts;
 - if the project default's IAM policy cannot be read, every component
   account is kept, because grants there are unknown. Restore read access and
-  re-run.
+  re-run;
+- if stripping an actAs grant fails, the accounts holding that grant are
+  kept.
+
+Both known-target reads are retried briefly on transient errors first. A
+project that reports *no* default at all is not an error here: no component
+account can be the default, so teardown proceeds.
 
 A component account that is the project's current Compute Engine default is
 also kept — other VMs may boot with it — after this installation's grants
