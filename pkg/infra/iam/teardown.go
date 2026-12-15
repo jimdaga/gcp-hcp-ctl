@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/go-logr/logr"
 
@@ -48,6 +49,9 @@ type TeardownResult struct {
 // gone. Every step tolerates not-found (the run is convergent: re-running
 // after a partial failure completes the remainder) and a failure does not
 // stop the remaining steps; all errors are reported together at the end.
+// The one dependency kept across a failure: a component account whose actAs
+// grant could not be stripped is not deleted, so the rerun can still find
+// and remove that grant.
 //
 // The shared worker service account is never deleted: only this
 // installation's members are stripped from its policy, so sibling
@@ -75,27 +79,36 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 
 	// 2. This installation's members on the shared worker account and on
 	// other shared accounts (the project's current or former Compute Engine
-	// default).
-	if len(manifest.WorkerGrantMembers) > 0 {
-		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, manifest.WorkerServiceAccount, manifest.WorkerGrantMembers, "workerGrant")
+	// default). When a strip fails, the component accounts holding that
+	// grant are kept (step 3): discovery recognizes this installation's
+	// grants only through its existing, stamped accounts, so deleting one
+	// first would leave the binding where a rerun can no longer find it.
+	retained := map[string]string{} // component account email -> shared account still granting it
+	strip := func(account string, members []string, kind, label string) {
+		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, account, members, kind)
 		if err != nil {
-			failures = append(failures, fmt.Errorf("stripping this installation's members from the worker service account: %w", err))
-		} else {
-			result.Removed = append(result.Removed, removed...)
+			failures = append(failures, fmt.Errorf("stripping this installation's members from %s (kept the component accounts holding the grant so a rerun can retry): %w", label, err))
+			for _, member := range members {
+				retained[strings.TrimPrefix(member, "serviceAccount:")] = account
+			}
+			return
 		}
+		result.Removed = append(result.Removed, removed...)
+	}
+	if len(manifest.WorkerGrantMembers) > 0 {
+		strip(manifest.WorkerServiceAccount, manifest.WorkerGrantMembers, "workerGrant", "the worker service account")
 	}
 	for _, grant := range manifest.SharedAccountGrants {
-		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, grant.ServiceAccount, grant.Members, "sharedAccountGrant")
-		if err != nil {
-			failures = append(failures, fmt.Errorf("stripping this installation's members from service account %s: %w", grant.ServiceAccount, err))
-		} else {
-			result.Removed = append(result.Removed, removed...)
-		}
+		strip(grant.ServiceAccount, grant.Members, "sharedAccountGrant", "service account "+grant.ServiceAccount)
 	}
 
 	// 3. The component service accounts. Their IAM policies (the WIF
 	// bindings) vanish with them.
 	for _, email := range manifest.ServiceAccounts {
+		if account, kept := retained[email]; kept {
+			logger.Info("Keeping service account until its actAs grant is removed; re-run iam destroy", "email", email, "grantedOn", account)
+			continue
+		}
 		resource := fmt.Sprintf("projects/%s/serviceAccounts/%s", manifest.ProjectID, email)
 		if err := cloud.DeleteServiceAccount(ctx, resource); err != nil {
 			if !isNotFoundError(err) {

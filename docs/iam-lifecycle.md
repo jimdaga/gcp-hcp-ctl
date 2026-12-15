@@ -265,6 +265,11 @@ re-running after a partial failure completes the remainder — and ordered:
 4. the workload identity providers, then the pools,
 5. the custom roles, last, once nothing references them.
 
+If stripping an actAs grant fails, the component accounts holding that grant
+are kept rather than deleted: a rerun recognizes this installation's grants
+only through its existing accounts, so keeping them is what lets the rerun
+find and remove the grant before deleting the account.
+
 Two safety properties are guaranteed:
 
 - **The shared default Compute worker service account is never deleted.**

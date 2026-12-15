@@ -176,6 +176,7 @@ type fakeTeardownCloud struct {
 	deletedPools      []string
 	deletedRoles      []string
 	setPolicies       map[string]*iamv1.Policy
+	setPolicyErr      map[string]error
 	removeGrantsErr   error
 	deleteAccountErr  func(email string) error
 	deleteProviderErr func(id string) error
@@ -208,6 +209,9 @@ func (f *fakeTeardownCloud) RemoveProjectRoleGrants(_ context.Context, grants []
 }
 
 func (f *fakeTeardownCloud) SetServiceAccountIAMPolicy(_ context.Context, resource string, policy *iamv1.Policy) error {
+	if err, found := f.setPolicyErr[resource]; found {
+		return err
+	}
 	f.setPolicies[resource] = policy
 	f.accountPolicies[resource] = policy
 	return nil
@@ -221,6 +225,15 @@ func (f *fakeTeardownCloud) DeleteServiceAccount(_ context.Context, resource str
 		}
 	}
 	f.deletedAccounts = append(f.deletedAccounts, email)
+	// A deleted account drops out of the project listing, as in GCP, so a
+	// rerun's discovery sees only what is left.
+	kept := f.accounts[:0]
+	for _, account := range f.accounts {
+		if account.Email != email {
+			kept = append(kept, account)
+		}
+	}
+	f.accounts = kept
 	return nil
 }
 
@@ -672,5 +685,85 @@ func TestTeardownUnreadableSharedAccount(t *testing.T) {
 	}
 	if len(manifest.WorkerGrantMembers) != 1 || len(manifest.ServiceAccounts) != len(rendered.ServiceAccounts) {
 		t.Fatalf("discovery incomplete: worker=%v accounts=%v", manifest.WorkerGrantMembers, manifest.ServiceAccounts)
+	}
+}
+
+// TestTeardownRetriesFailedGrantCleanup checks a failed actAs policy write
+// keeps the component account holding that grant, so a rerun can still
+// identify and strip it. Discovery recognizes this installation's grants only
+// through its existing, stamped accounts: deleting the account first would
+// orphan the binding beyond what a rerun can find.
+func TestTeardownRetriesFailedGrantCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource func(rendered *plan.Plan) string
+		setup    func(cloud *fakeTeardownCloud, rendered *plan.Plan)
+	}{
+		{
+			name:     "worker account",
+			resource: func(*plan.Plan) string { return "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com" },
+			setup:    func(*fakeTeardownCloud, *plan.Plan) {},
+		},
+		{
+			name:     "project default account",
+			resource: func(*plan.Plan) string { return "projects/test-project/serviceAccounts/" + legacyDefaultCompute },
+			setup: func(cloud *fakeTeardownCloud, rendered *plan.Plan) {
+				cloud.defaultCompute = legacyDefaultCompute
+				cloud.accountPolicies["projects/test-project/serviceAccounts/"+legacyDefaultCompute] = &iamv1.Policy{Bindings: []*iamv1.Binding{{
+					Role:    workerActAsRole,
+					Members: []string{"serviceAccount:" + rendered.ServiceAccounts[0].Email},
+				}}}
+			},
+		},
+	} {
+		t.Run("When stripping the "+tc.name+" fails it should keep the account and complete on rerun", func(t *testing.T) {
+			cloud, rendered := newFakeTeardownCloud(t)
+			tc.setup(cloud, rendered)
+			resource := tc.resource(rendered)
+			holder := rendered.ServiceAccounts[0].Email
+			member := "serviceAccount:" + holder
+			cloud.setPolicyErr = map[string]error{resource: &googleapi.Error{Code: 409, Message: "etag conflict"}}
+
+			// First run: the policy write fails.
+			manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err == nil {
+				t.Fatal("teardown succeeded despite a failed policy write")
+			}
+			for _, deleted := range cloud.deletedAccounts {
+				if deleted == holder {
+					t.Fatalf("deleted %s while its actAs grant on %s was still in place", holder, resource)
+				}
+			}
+			if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts)-1 {
+				t.Fatalf("accounts deleted = %v, want every component account except %s", cloud.deletedAccounts, holder)
+			}
+
+			// Rerun: the write succeeds, and discovery still finds the grant
+			// through the kept account.
+			delete(cloud.setPolicyErr, resource)
+			manifest, err = DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(manifest.ServiceAccounts) != 1 || manifest.ServiceAccounts[0] != holder {
+				t.Fatalf("rerun accounts = %v, want only the kept %s", manifest.ServiceAccounts, holder)
+			}
+			if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+				t.Fatalf("rerun failed: %v", err)
+			}
+			for _, binding := range cloud.accountPolicies[resource].Bindings {
+				for _, m := range binding.Members {
+					if m == member {
+						t.Fatalf("rerun left %s on %s", member, resource)
+					}
+				}
+			}
+			if cloud.deletedAccounts[len(cloud.deletedAccounts)-1] != holder {
+				t.Fatalf("rerun did not delete the kept account %s: %v", holder, cloud.deletedAccounts)
+			}
+		})
 	}
 }
