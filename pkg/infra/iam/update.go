@@ -158,6 +158,9 @@ func (o *UpdateOptions) Run(ctx context.Context, clusters clusterUpdater, servic
 	// when it is not the contract worker account, the worker grants are
 	// converged onto it as well.
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	if errors.Is(err, gcpiam.ErrNoDefaultServiceAccount) {
+		return nil, fmt.Errorf("%w: NodePool VMs that name no service account cannot boot — set a project default service account in the project and re-run", err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("reading the project's default Compute Engine service account: %w", err)
 	}
