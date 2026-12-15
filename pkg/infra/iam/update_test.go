@@ -13,6 +13,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/config"
+	gcpiam "github.com/openshift-online/gcp-hcp-ctl/pkg/gcp/iam"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/platformapi"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/wifconfigtemplate"
@@ -67,7 +68,26 @@ func (f *fakeUpdateCloud) GetProjectIAMPolicy(context.Context) (*cloudresourcema
 }
 
 func (f *fakeUpdateCloud) GetServiceAccountIAMPolicy(_ context.Context, resource string) (*iamv1.Policy, error) {
-	return f.accountPolicies[resource], nil
+	return copyIAMPolicy(f.accountPolicies[resource]), nil
+}
+
+// AddServiceAccountIAMRoles records the grant like the apply fake and also
+// writes it into the policies the drift gate and post-update verification
+// read, so convergence is observable.
+func (f *fakeUpdateCloud) AddServiceAccountIAMRoles(ctx context.Context, resource, member string, roles []string) ([]string, error) {
+	added, err := f.fakeApplyCloud.AddServiceAccountIAMRoles(ctx, resource, member, roles)
+	if err != nil {
+		return nil, err
+	}
+	policy := f.accountPolicies[resource]
+	if policy == nil {
+		policy = &iamv1.Policy{}
+		f.accountPolicies[resource] = policy
+	}
+	for _, role := range roles {
+		gcpiam.AddServiceAccountPolicyMember(policy, role, member)
+	}
+	return added, nil
 }
 
 // updateCatalog serves the pinned contract, a second contract with one added
@@ -257,6 +277,64 @@ func TestUpdateAppliesUnion(t *testing.T) {
 	}
 	if !verification.InSync {
 		t.Fatalf("post-update verification drifted: %+v", verification)
+	}
+}
+
+// TestUpdateAppliesUnionWithProjectDefault checks the update converges the
+// worker grants onto both targets when the project default is not the
+// standard worker account: identical member/role pairs on the worker and on
+// a legacy default stay distinct in the union, the default starts without
+// them, and post-update verification reports both sets as matching.
+func TestUpdateAppliesUnionWithProjectDefault(t *testing.T) {
+	server, pinnedRef, _ := updateCatalog(t)
+	_, _, rendered := verifyFixture(t)
+	cluster := verifyCluster(rendered, pinnedRef)
+	cloud := updateInSyncCloud(t, rendered, "compute.unions.extra")
+	cloud.defaultCompute = legacyDefaultCompute
+	cloud.defaultAccount = &iamv1.ServiceAccount{Email: legacyDefaultCompute, UniqueId: "legacy"}
+	clusters := &fakeUpdateClusters{cluster: cluster}
+	workerResource := fmt.Sprintf("projects/%s/serviceAccounts/%s", rendered.ProjectID, rendered.WorkerServiceAccount)
+	defaultResource := fmt.Sprintf("projects/%s/serviceAccounts/%s", rendered.ProjectID, legacyDefaultCompute)
+	if policyHasMember(cloud.accountPolicies[defaultResource], rendered.WorkerServiceAccountGrants[0].Member) {
+		t.Fatal("fixture: the project default must start without the worker grants")
+	}
+
+	result, err := runUpdate(t, server, clusters, cloud, "5.0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Applied {
+		t.Fatalf("result = %+v", result)
+	}
+	for _, grant := range rendered.WorkerServiceAccountGrants {
+		if !policyHasMember(cloud.accountPolicies[workerResource], grant.Member) {
+			t.Errorf("worker grant for %s did not survive the update", grant.Member)
+		}
+		if !policyHasMember(cloud.accountPolicies[defaultResource], grant.Member) {
+			t.Errorf("project default grant for %s was not converged", grant.Member)
+		}
+	}
+
+	verifyClient, err := platformapi.NewClientForTest(server.URL, "test-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verification, err := (&VerifyOptions{ProjectID: "test-project", ClusterName: "my-cluster"}).Run(
+		t.Context(), clusters, verifyClient.WIFConfigTemplates(), cloud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !verification.InSync {
+		t.Fatalf("post-update verification drifted: %+v", verification.Grants)
+	}
+	matches := map[string]int{}
+	for _, grant := range verification.Grants {
+		if grant.Status == StatusMatches {
+			matches[grant.On]++
+		}
+	}
+	if want := len(rendered.WorkerServiceAccountGrants); matches[rendered.WorkerServiceAccount] != want || matches[legacyDefaultCompute] != want {
+		t.Fatalf("matching grants = %v, want %d on each of the worker and the project default", matches, want)
 	}
 }
 
