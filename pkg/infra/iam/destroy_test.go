@@ -449,15 +449,22 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		if policy == nil {
 			t.Fatal("project default policy was not rewritten")
 		}
+		var actAs *iamv1.Binding
 		for _, binding := range policy.Bindings {
 			for _, member := range binding.Members {
 				if member == mine {
 					t.Fatalf("installation member %s was not stripped", mine)
 				}
 			}
-			if binding.Role == workerActAsRole && (len(binding.Members) != 1 || binding.Members[0] != sibling) {
-				t.Fatalf("sibling members = %v, want only %s", binding.Members, sibling)
+			if binding.Role == workerActAsRole {
+				actAs = binding
 			}
+		}
+		if actAs == nil {
+			t.Fatalf("actAs binding removed from the project default; sibling %s must keep its grant", sibling)
+		}
+		if len(actAs.Members) != 1 || actAs.Members[0] != sibling {
+			t.Fatalf("sibling members = %v, want only %s", actAs.Members, sibling)
 		}
 		found := false
 		for _, removed := range result.Removed {
