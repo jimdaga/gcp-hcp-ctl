@@ -4,6 +4,7 @@ package iam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -105,13 +106,20 @@ func (c *Client) GetDefaultComputeServiceAccount(ctx context.Context) (string, e
 		return "", wrapAuthError("getting the default Compute Engine service account", err)
 	}
 	// An omitted field must not read as the standard default: callers would
-	// then plan, verify or tear down without knowing which account Compute
-	// Engine attaches to NodePool VMs.
+	// then plan or verify without knowing which account Compute Engine
+	// attaches to NodePool VMs. It is reported as ErrNoDefaultServiceAccount
+	// so callers can tell it apart from a failed read.
 	if project.DefaultServiceAccount == "" {
-		return "", fmt.Errorf("getting the default Compute Engine service account: project %s returned no defaultServiceAccount", c.ProjectID)
+		return "", fmt.Errorf("project %s: %w", c.ProjectID, ErrNoDefaultServiceAccount)
 	}
 	return project.DefaultServiceAccount, nil
 }
+
+// ErrNoDefaultServiceAccount reports that Compute Engine answered but named no
+// default service account for the project — for example, the default account
+// was never created or was deleted. It is not a permission or API failure:
+// no account is attached to VMs that do not name one.
+var ErrNoDefaultServiceAccount = errors.New("Compute Engine reports no default service account for the project")
 
 // GetProjectIAMPolicy retrieves the IAM policy for the configured project.
 func (c *Client) GetProjectIAMPolicy(ctx context.Context) (*cloudresourcemanager.Policy, error) {

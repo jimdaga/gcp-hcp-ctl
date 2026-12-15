@@ -2,10 +2,12 @@ package iam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 
+	gcpiam "github.com/openshift-online/gcp-hcp-ctl/pkg/gcp/iam"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/platformapi"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/wifconfigtemplate"
@@ -181,6 +183,9 @@ func (o *PreviewOptions) Run(ctx context.Context, cloud previewClient, services 
 	}
 	workerEmail := fmt.Sprintf("%d-compute@developer.gserviceaccount.com", projectNumber)
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	if errors.Is(err, gcpiam.ErrNoDefaultServiceAccount) {
+		return nil, fmt.Errorf("%w: NodePool VMs that name no service account cannot boot — set a project default service account in the project (for example, re-create the default Compute Engine service account) and re-run", err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("reading the project's default Compute Engine service account (NodePool VMs boot with it, so its actAs grants cannot be planned without it): %w", err)
 	}

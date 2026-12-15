@@ -108,9 +108,14 @@ the run, and so does a default owned by another project: worker grants
 address accounts in the customer project, so cross-project defaults are not
 supported — set the project default to an account in the project.
 
+A project that reports no default service account at all (for example, the
+default Compute Engine account was deleted) also blocks `iam create`:
+NodePool VMs that name no account cannot boot there, so set a project
+default first.
+
 `iam verify` expects the grants on the project default too; it reports a
-cross-project default, or one it cannot read, as `DIVERGED` and still
-verifies everything else. `iam update` converges the grants when it applies
+cross-project default, a missing one, or one it cannot read as `DIVERGED`
+and still verifies everything else. `iam update` converges the grants when it applies
 a new contract, and `iam destroy` strips this installation's members from
 the project default.
 
@@ -119,8 +124,9 @@ former default and the new default has none, so new NodePool VMs fail to
 boot until the new default is granted (see the repair below). Finding grants
 on a former default does not depend on the current default: `iam destroy`
 also scans the project's other service accounts — skipping HCP component
-accounts of any installation — for this installation's unconditional actAs
-members (one IAM policy read per account) and strips them wherever they are.
+accounts of any installation, which are never expected to be a project
+default — for this installation's unconditional actAs members (one IAM
+policy read per account) and strips them wherever they are.
 Teardown as a whole still reads the current default — see
 [`iam destroy`](#6-iam-destroy--tear-the-installations-iam-down) for how an
 unreadable default is handled.
@@ -289,9 +295,11 @@ outstanding:
 - if reading the standard worker account's IAM policy fails (other than
   not-found), or the project's current default cannot be read at all,
   discovery stops before anything is removed — without the default,
-  teardown cannot tell whether one of the component accounts is it. Grant
-  the access (for the default, `compute.projects.get`; enable the Compute
-  Engine API if it is disabled) and re-run;
+  teardown cannot tell whether one of the component accounts is it. Both
+  reads are retried briefly on transient errors first. Grant the access (for
+  the default, `compute.projects.get`; enable the Compute Engine API if it is
+  disabled) and re-run. A project that reports *no* default is not an error
+  here: no component account can be the default, so teardown proceeds;
 - if stripping an actAs grant fails, the accounts holding that grant are
   kept;
 - if the project default's IAM policy cannot be read, every component
@@ -329,9 +337,10 @@ Two safety properties are guaranteed:
   unrelated bindings — conditional ones included — are written back
   unchanged. Only unconditional bindings are stripped: `iam create` never
   writes conditional grants, so a conditional binding naming a component
-  account is someone else's and is left alone. Unreadable defaults and
-  policies are listed as unconfirmed for manual inspection; whether the
-  component accounts are kept follows the rules above.
+  account is someone else's and is left alone. An unreadable project-default
+  policy, or an unreadable account in the former-default scan, is listed as
+  unconfirmed for manual inspection; whether the component accounts are kept
+  follows the rules above.
 - **Soft-deleted (tombstoned) roles and pools are listed for visibility but
   not touched** — they are already gone, and their names stay reserved by
   Google regardless.

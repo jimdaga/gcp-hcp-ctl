@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	gcpiam "github.com/openshift-online/gcp-hcp-ctl/pkg/gcp/iam"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/platformapi"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/wifconfigtemplate"
@@ -833,5 +834,17 @@ func TestPreviewRejectsCrossProjectDefault(t *testing.T) {
 	}
 	if preview != nil {
 		t.Fatalf("preview = %+v, want none: nothing may be applied", preview)
+	}
+}
+
+// TestPreviewRejectsMissingProjectDefault checks a project that reports no
+// default service account is refused with a remedy that matches the cause.
+func TestPreviewRejectsMissingProjectDefault(t *testing.T) {
+	server, _ := previewCatalog(t, false)
+	cloud := baselineCloud(t)
+	cloud.defaultComputeErr = fmt.Errorf("project test-project: %w", gcpiam.ErrNoDefaultServiceAccount)
+	_, err := runPreview(t, server, cloud, fakeServiceChecker{})
+	if !errors.Is(err, gcpiam.ErrNoDefaultServiceAccount) || !strings.Contains(err.Error(), "set a project default service account") || strings.Contains(err.Error(), "compute.projects.get") {
+		t.Fatalf("err = %v, want the no-default cause with its own remedy", err)
 	}
 }

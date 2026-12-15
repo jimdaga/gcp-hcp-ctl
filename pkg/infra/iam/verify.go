@@ -2,6 +2,7 @@ package iam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -299,6 +300,12 @@ func (o *VerifyOptions) verifyConfiguration(ctx context.Context, cluster *gcpv1.
 	var defaultFinding *GrantVerification
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
 	switch {
+	case errors.Is(err, gcpiam.ErrNoDefaultServiceAccount):
+		defaultFinding = &GrantVerification{
+			Role: workerActAsRole, On: "project default Compute Engine service account", Status: StatusDiverged,
+			Detail: "Compute Engine reports no default service account for the project; NodePool VMs that name no account cannot boot — set a project default service account in the project",
+		}
+		defaultCompute = ""
 	case err != nil:
 		defaultFinding = &GrantVerification{
 			Role: workerActAsRole, On: "project default Compute Engine service account", Status: StatusDiverged,

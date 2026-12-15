@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/openshift-online/gcp-hcp-ctl/internal/exit"
@@ -1143,4 +1144,102 @@ func TestTeardownScanBehavior(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestDiscoveryKnownTargetReads checks the reads of the two known grant
+// targets: an unreadable worker policy stops discovery before anything is
+// removed while a not-found one does not, a project that reports no default
+// is torn down normally, and transient errors on the worker read and the
+// default lookup are retried.
+func TestDiscoveryKnownTargetReads(t *testing.T) {
+	workerResource := "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com"
+
+	t.Run("When the worker policy is unreadable it should stop before removing anything", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.accountPolicyErrs = map[string]error{workerResource: &googleapi.Error{Code: 403, Message: "denied"}}
+		if _, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID); err == nil || !strings.Contains(err.Error(), "worker service-account IAM policy") {
+			t.Fatalf("err = %v, want discovery to stop on the unreadable worker policy", err)
+		}
+		if len(cloud.deletedAccounts) != 0 || len(cloud.deletedRoles) != 0 || len(cloud.setPolicies) != 0 {
+			t.Fatalf("something was removed: accounts=%v roles=%v policies=%v", cloud.deletedAccounts, cloud.deletedRoles, cloud.setPolicies)
+		}
+	})
+
+	t.Run("When the worker account is gone it should continue", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.accountPolicyErrs = map[string]error{workerResource: &googleapi.Error{Code: 404, Message: "not found"}}
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatalf("a missing worker account must not stop discovery: %v", err)
+		}
+		if len(manifest.WorkerGrantMembers) != 0 || len(manifest.ServiceAccounts) != len(rendered.ServiceAccounts) {
+			t.Fatalf("worker=%v accounts=%v", manifest.WorkerGrantMembers, manifest.ServiceAccounts)
+		}
+	})
+
+	t.Run("When the project reports no default it should tear down normally", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.defaultComputeErr = fmt.Errorf("project test-project: %w", gcpiam.ErrNoDefaultServiceAccount)
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatalf("no default must not stop discovery: %v", err)
+		}
+		if manifest.DefaultComputeServiceAccount != "" || len(manifest.KeptAccounts()) != 0 {
+			t.Fatalf("default=%q kept=%+v, want nothing to keep", manifest.DefaultComputeServiceAccount, manifest.KeptAccounts())
+		}
+		if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts) {
+			t.Fatalf("deleted = %v, want every component account", cloud.deletedAccounts)
+		}
+	})
+
+	t.Run("When the worker read and default lookup fail transiently it should retry", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.transientPolicyErrs = map[string]int{workerResource: 1}
+		cloud.transientCode = 429
+		cloud.transientDefaultErrs = 1
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatalf("transient errors must be retried: %v", err)
+		}
+		if len(manifest.WorkerGrantMembers) != 1 {
+			t.Fatalf("worker members = %v, want the grant found after the retry", manifest.WorkerGrantMembers)
+		}
+	})
+}
+
+// TestWithReadRetryStopsOnCancel checks the read retry returns promptly when
+// the context is cancelled instead of waiting out its backoff.
+func TestWithReadRetryStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	calls := 0
+	start := time.Now()
+	err := withReadRetry(ctx, func() error {
+		calls++
+		return &googleapi.Error{Code: 503, Message: "unavailable"}
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("err = %v, calls = %d, want context.Canceled after one attempt", err, calls)
+	}
+	if elapsed := time.Since(start); elapsed >= policyReadBackoff {
+		t.Fatalf("returned after %v, want before the %v backoff", elapsed, policyReadBackoff)
+	}
+}
+
+// TestStripToleratesGoneAccount checks the strip treats a not-found account
+// as already clean: its grants vanished with it.
+func TestStripToleratesGoneAccount(t *testing.T) {
+	cloud, _ := newFakeTeardownCloud(t)
+	resource := "projects/test-project/serviceAccounts/gone@test-project.iam.gserviceaccount.com"
+	cloud.accountPolicyErrs = map[string]error{resource: &googleapi.Error{Code: 404, Message: "not found"}}
+	removed, err := stripActAsMembers(t.Context(), cloud, "test-project", "gone@test-project.iam.gserviceaccount.com", []string{"serviceAccount:x@test-project.iam.gserviceaccount.com"}, "sharedAccountGrant")
+	if err != nil || len(removed) != 0 {
+		t.Fatalf("removed = %v, err = %v, want a no-op", removed, err)
+	}
+	if _, written := cloud.setPolicies[resource]; written {
+		t.Fatal("wrote a policy for an account that is gone")
+	}
 }

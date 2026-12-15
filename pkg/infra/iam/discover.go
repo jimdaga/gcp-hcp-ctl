@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	gcpiam "github.com/openshift-online/gcp-hcp-ctl/pkg/gcp/iam"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	cloudresourcemanager "google.golang.org/api/cloudresourcemanager/v1"
 	"google.golang.org/api/googleapi"
@@ -389,7 +390,7 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 	// Sibling installations' members are untouched. The account may already
 	// be gone (Compute API never enabled, or the project default replaced);
 	// its grants vanished with it.
-	members, err := installationActAsMembers(ctx, cloud, projectID, manifest.WorkerServiceAccount, accountSet)
+	members, err := readActAsMembers(ctx, cloud, projectID, manifest.WorkerServiceAccount, accountSet)
 	if err != nil {
 		return fmt.Errorf("reading worker service-account IAM policy: %w", err)
 	}
@@ -397,15 +398,22 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 
 	// The project's current Compute Engine default, which NodePool VMs boot
 	// with and the worker grants are also applied to when it differs.
-	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
-	if err == nil && defaultCompute == "" {
-		err = errors.New("no default service account reported")
+	// A project that reports no default at all has nothing to keep or strip
+	// there: no component account can be the default.
+	var defaultCompute string
+	err = withReadRetry(ctx, func() error {
+		var err error
+		defaultCompute, err = cloud.GetDefaultComputeServiceAccount(ctx)
+		return err
+	})
+	if errors.Is(err, gcpiam.ErrNoDefaultServiceAccount) {
+		defaultCompute, err = "", nil
 	}
 	if err != nil {
 		return fmt.Errorf("reading the project's default Compute Engine service account: %w — teardown needs it to tell whether one of this installation's service accounts is the project default; grant compute.projects.get (for example roles/compute.viewer), enable the Compute Engine API if it is disabled, and re-run (nothing was removed)", err)
 	}
 	switch {
-	case defaultCompute == manifest.WorkerServiceAccount:
+	case defaultCompute == "" || defaultCompute == manifest.WorkerServiceAccount:
 	case !plan.ServiceAccountInProject(defaultCompute, projectID, manifest.ProjectNumber):
 		// iam create refuses cross-project defaults, so no installation
 		// grant was ever written there; it is reported, not inspected.
@@ -474,15 +482,28 @@ const (
 // readActAsMembers is installationActAsMembers with a short retry on
 // transient errors (rate limiting and server errors).
 func readActAsMembers(ctx context.Context, cloud discoverClient, projectID, account string, accountSet map[string]bool) ([]string, error) {
+	var members []string
+	err := withReadRetry(ctx, func() error {
+		var err error
+		members, err = installationActAsMembers(ctx, cloud, projectID, account, accountSet)
+		return err
+	})
+	return members, err
+}
+
+// withReadRetry runs a read, retrying it briefly on transient errors. It
+// gives up after policyReadAttempts, on a non-transient error, or when the
+// context ends.
+func withReadRetry(ctx context.Context, read func() error) error {
 	backoff := policyReadBackoff
 	for attempt := 1; ; attempt++ {
-		members, err := installationActAsMembers(ctx, cloud, projectID, account, accountSet)
+		err := read()
 		if err == nil || attempt == policyReadAttempts || !isTransientReadError(err) {
-			return members, err
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(backoff):
 		}
 		backoff *= 2

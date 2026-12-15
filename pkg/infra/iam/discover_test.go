@@ -27,8 +27,12 @@ type fakeDiscoverCloud struct {
 	defaultComputeErr error
 	// accountPolicyErrs fails reads of specific account IAM policies.
 	accountPolicyErrs map[string]error
-	// transientPolicyErrs fails the next N reads of a policy with a 503.
+	// transientPolicyErrs fails the next N reads of a policy with
+	// transientCode (503 when unset).
 	transientPolicyErrs map[string]int
+	transientCode       int
+	// transientDefaultErrs fails the next N default lookups with a 503.
+	transientDefaultErrs int
 	// policyReads counts policy reads per resource.
 	policyReads map[string]int
 }
@@ -38,6 +42,10 @@ func (f *fakeDiscoverCloud) GetProjectNumber(context.Context) (int64, error) {
 }
 
 func (f *fakeDiscoverCloud) GetDefaultComputeServiceAccount(context.Context) (string, error) {
+	if f.transientDefaultErrs > 0 {
+		f.transientDefaultErrs--
+		return "", &googleapi.Error{Code: 503, Message: "backend unavailable"}
+	}
 	if f.defaultComputeErr != nil {
 		return "", f.defaultComputeErr
 	}
@@ -74,7 +82,11 @@ func (f *fakeDiscoverCloud) GetServiceAccountIAMPolicy(_ context.Context, resour
 	f.policyReads[resource]++
 	if f.transientPolicyErrs[resource] > 0 {
 		f.transientPolicyErrs[resource]--
-		return nil, &googleapi.Error{Code: 503, Message: "backend unavailable"}
+		code := f.transientCode
+		if code == 0 {
+			code = 503
+		}
+		return nil, &googleapi.Error{Code: code, Message: "transient"}
 	}
 	if err, found := f.accountPolicyErrs[resource]; found {
 		return nil, err

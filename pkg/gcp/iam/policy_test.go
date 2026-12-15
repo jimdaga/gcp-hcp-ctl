@@ -3,6 +3,7 @@ package iam
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -174,8 +175,8 @@ func TestGetDefaultComputeServiceAccount(t *testing.T) {
 			}
 			got, err := client.GetDefaultComputeServiceAccount(t.Context())
 			if tc.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "no defaultServiceAccount") {
-					t.Fatalf("got %q, err = %v, want an omitted-field error", got, err)
+				if !errors.Is(err, ErrNoDefaultServiceAccount) {
+					t.Fatalf("got %q, err = %v, want ErrNoDefaultServiceAccount", got, err)
 				}
 				return
 			}

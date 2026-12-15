@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/openshift-online/gcp-hcp-ctl/internal/exit"
+	gcpiam "github.com/openshift-online/gcp-hcp-ctl/pkg/gcp/iam"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/infra/iam/plan"
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/wifconfigtemplate"
 	gcpv1 "github.com/openshift-online/gecko/platform-api/api/public/v1"
@@ -882,5 +883,30 @@ func TestVerifyReportsCrossProjectDefault(t *testing.T) {
 	}
 	if _, read := cloud.accountPolicies["projects/test-project/serviceAccounts/"+crossProject]; read {
 		t.Fatal("unexpected policy for the cross-project default")
+	}
+}
+
+// TestVerifyReportsMissingProjectDefault checks a project that reports no
+// default service account is reported as drift with its own remedy, and the
+// rest of the report is still produced.
+func TestVerifyReportsMissingProjectDefault(t *testing.T) {
+	cluster, templates, rendered := verifyFixture(t)
+	cloud := inSyncCloud(t, rendered)
+	cloud.defaultComputeErr = fmt.Errorf("project test-project: %w", gcpiam.ErrNoDefaultServiceAccount)
+	verification, err := runVerify(t, cluster, templates, cloud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, grant := range verification.Grants {
+		if grant.Status == StatusDiverged && strings.Contains(grant.Detail, "no default service account") {
+			found = true
+			if strings.Contains(grant.Detail, "compute.projects.get") {
+				t.Fatalf("detail %q points at permissions for a missing default", grant.Detail)
+			}
+		}
+	}
+	if !found || verification.InSync {
+		t.Fatalf("grants = %+v, want a diverged no-default finding", verification.Grants)
 	}
 }
