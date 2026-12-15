@@ -477,8 +477,14 @@ func TestBuildProjectDefaultComputeAccount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, _ := plan.Fingerprint()
-		want, _ := standard.Fingerprint()
+		got, err := plan.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := standard.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got == want {
 			t.Fatal("fingerprint must bind the project default account grants")
 		}
