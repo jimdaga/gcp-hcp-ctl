@@ -1121,7 +1121,12 @@ func TestTeardownScanBehavior(t *testing.T) {
 		resource := "projects/test-project/serviceAccounts/" + sibling
 		mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
 		unrelated := "user:ops@example.com"
-		cloud.accountPolicies[resource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{Role: workerActAsRole, Members: []string{mine, unrelated}}}}
+		siblingMember := "serviceAccount:xyz-gcp-pd-csi@test-project.iam.gserviceaccount.com"
+		cloud.accounts = append(cloud.accounts, &iamv1.ServiceAccount{
+			Email: "xyz-gcp-pd-csi@test-project.iam.gserviceaccount.com", UniqueId: "sibling-csi",
+			Description: "OpenShift Hosted Control Plane installation xyz component gcp-pd-csi",
+		})
+		cloud.accountPolicies[resource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{Role: workerActAsRole, Members: []string{mine, unrelated, siblingMember}}}}
 
 		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
 		if err != nil {
@@ -1134,8 +1139,8 @@ func TestTeardownScanBehavior(t *testing.T) {
 			t.Fatal(err)
 		}
 		written := cloud.accountPolicies[resource]
-		if policyHasMember(written, mine) || !policyHasMember(written, unrelated) {
-			t.Fatalf("sibling policy = %+v, want only %s stripped", written, mine)
+		if policyHasMember(written, mine) || !policyHasMember(written, unrelated) || !policyHasMember(written, siblingMember) {
+			t.Fatalf("sibling policy = %+v, want only %s stripped and the sibling's own member kept", written, mine)
 		}
 		for _, deleted := range cloud.deletedAccounts {
 			if deleted == sibling {
@@ -1264,4 +1269,52 @@ func TestStripToleratesGoneAccount(t *testing.T) {
 	if _, written := cloud.setPolicies[resource]; written {
 		t.Fatal("wrote a policy for an account that is gone")
 	}
+}
+
+// TestTeardownUnknownDefaultReporting checks an unreadable default is
+// surfaced in the manifest and the confirmation, that the former-default scan
+// still runs while it is unknown, and that a cancelled context aborts
+// discovery instead of being recorded as an unknown default.
+func TestTeardownUnknownDefaultReporting(t *testing.T) {
+	t.Run("When the default is unknown it should be reported and the scan should still run", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.defaultComputeErr = &googleapi.Error{Code: 403, Message: "compute.projects.get denied"}
+		const formerDefault = "former-default@test-project.iam.gserviceaccount.com"
+		cloud.accounts = append(cloud.accounts, &iamv1.ServiceAccount{Email: formerDefault, UniqueId: "former"})
+		mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+		cloud.accountPolicies["projects/test-project/serviceAccounts/"+formerDefault] = &iamv1.Policy{Bindings: []*iamv1.Binding{{Role: workerActAsRole, Members: []string{mine}}}}
+
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, resource := range manifest.Unconfirmed {
+			if resource.Kind == "defaultComputeServiceAccount" && resource.ID == "unknown" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("unconfirmed = %+v, want the unknown default reported", manifest.Unconfirmed)
+		}
+		if got := sharedMembers(manifest, formerDefault); len(got) != 1 || got[0] != mine {
+			t.Fatalf("former default members = %v, want the scan to run while the default is unknown", got)
+		}
+		var out bytes.Buffer
+		if err := renderManifest(&out, manifest); err != nil {
+			t.Fatal(err)
+		}
+		if text := out.String(); !strings.Contains(text, "defaultComputeServiceAccount unknown") || !strings.Contains(text, "Service accounts to delete (0):") || !strings.Contains(text, keptForUnknownDefault) {
+			t.Fatalf("confirmation does not surface the unknown default and its retention:\n%s", text)
+		}
+	})
+
+	t.Run("When the context is cancelled during the lookup it should abort", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cloud.defaultComputeHook = cancel
+		if _, err := DiscoverTeardown(ctx, cloud, "test-project", rendered.InfraID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }

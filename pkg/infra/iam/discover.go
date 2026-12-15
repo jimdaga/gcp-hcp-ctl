@@ -412,6 +412,10 @@ func discoverGrants(ctx context.Context, cloud discoverClient, manifest *Teardow
 	if errors.Is(err, gcpiam.ErrNoDefaultServiceAccount) {
 		defaultCompute, err = "", nil
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// A cancelled run is not an unreadable default.
+		return ctxErr
+	}
 	if err != nil {
 		manifest.DefaultComputeUnknown = true
 		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{

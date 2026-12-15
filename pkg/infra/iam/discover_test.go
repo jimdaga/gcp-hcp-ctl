@@ -33,6 +33,8 @@ type fakeDiscoverCloud struct {
 	transientCode       int
 	// transientDefaultErrs fails the next N default lookups with a 503.
 	transientDefaultErrs int
+	// defaultComputeHook runs at the start of each default lookup.
+	defaultComputeHook func()
 	// policyReads counts policy reads per resource.
 	policyReads map[string]int
 }
@@ -41,7 +43,13 @@ func (f *fakeDiscoverCloud) GetProjectNumber(context.Context) (int64, error) {
 	return f.projectNumber, nil
 }
 
-func (f *fakeDiscoverCloud) GetDefaultComputeServiceAccount(context.Context) (string, error) {
+func (f *fakeDiscoverCloud) GetDefaultComputeServiceAccount(ctx context.Context) (string, error) {
+	if f.defaultComputeHook != nil {
+		f.defaultComputeHook()
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	if f.transientDefaultErrs > 0 {
 		f.transientDefaultErrs--
 		return "", &googleapi.Error{Code: 503, Message: "backend unavailable"}
