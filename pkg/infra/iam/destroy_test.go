@@ -923,8 +923,11 @@ func TestTeardownCrossProjectDefault(t *testing.T) {
 	const crossProject = "custom-default@other-project.iam.gserviceaccount.com"
 	cloud, rendered := newFakeTeardownCloud(t)
 	cloud.defaultCompute = crossProject
+	// A 403 sentinel on the wrong-project path: any accidental read lands in
+	// UnreadableSharedAccounts (asserted empty below). A 404 would not prove
+	// the skip, because a not-found policy read is a no-op.
 	wrongPath := "projects/test-project/serviceAccounts/" + crossProject
-	cloud.accountPolicyErrs = map[string]error{wrongPath: &googleapi.Error{Code: 404, Message: "not found"}}
+	cloud.accountPolicyErrs = map[string]error{wrongPath: &googleapi.Error{Code: 403, Message: "read of a cross-project default through the customer project"}}
 
 	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
 	if err != nil {
