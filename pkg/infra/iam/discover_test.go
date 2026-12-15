@@ -2,6 +2,7 @@ package iam
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -65,7 +66,25 @@ func (f *fakeDiscoverCloud) GetServiceAccountIAMPolicy(_ context.Context, resour
 	if err, found := f.accountPolicyErrs[resource]; found {
 		return nil, err
 	}
-	return f.accountPolicies[resource], nil
+	return copyIAMPolicy(f.accountPolicies[resource]), nil
+}
+
+// copyIAMPolicy deep-copies a policy, as a real API read returns a fresh
+// object: in-place edits by the caller must not reach the stored policy
+// unless they are written back.
+func copyIAMPolicy(policy *iamv1.Policy) *iamv1.Policy {
+	if policy == nil {
+		return nil
+	}
+	data, err := json.Marshal(policy)
+	if err != nil {
+		panic(err)
+	}
+	out := &iamv1.Policy{}
+	if err := json.Unmarshal(data, out); err != nil {
+		panic(err)
+	}
+	return out
 }
 
 // discoverCloudFromRender builds the discovery cloud holding exactly one

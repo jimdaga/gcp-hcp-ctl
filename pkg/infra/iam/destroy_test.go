@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -170,13 +171,15 @@ func TestNewIAMCmd(t *testing.T) {
 type fakeTeardownCloud struct {
 	fakeDiscoverCloud
 
-	removedGrants     []gcpiam.ProjectRoleGrant
-	deletedAccounts   []string
-	deletedProviders  []string
-	deletedPools      []string
-	deletedRoles      []string
-	setPolicies       map[string]*iamv1.Policy
-	setPolicyErr      map[string]error
+	removedGrants    []gcpiam.ProjectRoleGrant
+	deletedAccounts  []string
+	deletedProviders []string
+	deletedPools     []string
+	deletedRoles     []string
+	setPolicies      map[string]*iamv1.Policy
+	setPolicyErr     map[string]error
+	// calls records successful policy writes and account deletions in order.
+	calls             []string
 	removeGrantsErr   error
 	deleteAccountErr  func(email string) error
 	deleteProviderErr func(id string) error
@@ -213,7 +216,8 @@ func (f *fakeTeardownCloud) SetServiceAccountIAMPolicy(_ context.Context, resour
 		return err
 	}
 	f.setPolicies[resource] = policy
-	f.accountPolicies[resource] = policy
+	f.accountPolicies[resource] = copyIAMPolicy(policy)
+	f.calls = append(f.calls, "setIamPolicy "+resource)
 	return nil
 }
 
@@ -225,6 +229,7 @@ func (f *fakeTeardownCloud) DeleteServiceAccount(_ context.Context, resource str
 		}
 	}
 	f.deletedAccounts = append(f.deletedAccounts, email)
+	f.calls = append(f.calls, "delete "+email)
 	// A deleted account drops out of the project listing, as in GCP, so a
 	// rerun's discovery sees only what is left.
 	kept := f.accounts[:0]
@@ -700,9 +705,11 @@ func TestTeardownRetriesFailedGrantCleanup(t *testing.T) {
 		setup    func(cloud *fakeTeardownCloud, rendered *plan.Plan)
 	}{
 		{
-			name:     "worker account",
-			resource: func(*plan.Plan) string { return "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com" },
-			setup:    func(*fakeTeardownCloud, *plan.Plan) {},
+			name: "worker account",
+			resource: func(*plan.Plan) string {
+				return "projects/test-project/serviceAccounts/123456789-compute@developer.gserviceaccount.com"
+			},
+			setup: func(*fakeTeardownCloud, *plan.Plan) {},
 		},
 		{
 			name:     "project default account",
@@ -740,10 +747,14 @@ func TestTeardownRetriesFailedGrantCleanup(t *testing.T) {
 			if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts)-1 {
 				t.Fatalf("accounts deleted = %v, want every component account except %s", cloud.deletedAccounts, holder)
 			}
+			if !policyHasMember(cloud.accountPolicies[resource], member) {
+				t.Fatalf("the failed write must leave %s on %s", member, resource)
+			}
 
 			// Rerun: the write succeeds, and discovery still finds the grant
 			// through the kept account.
 			delete(cloud.setPolicyErr, resource)
+			cloud.calls = nil
 			manifest, err = DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
 			if err != nil {
 				t.Fatal(err)
@@ -754,16 +765,27 @@ func TestTeardownRetriesFailedGrantCleanup(t *testing.T) {
 			if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
 				t.Fatalf("rerun failed: %v", err)
 			}
-			for _, binding := range cloud.accountPolicies[resource].Bindings {
-				for _, m := range binding.Members {
-					if m == member {
-						t.Fatalf("rerun left %s on %s", member, resource)
-					}
-				}
+			if policyHasMember(cloud.accountPolicies[resource], member) {
+				t.Fatalf("rerun left %s on %s", member, resource)
 			}
-			if cloud.deletedAccounts[len(cloud.deletedAccounts)-1] != holder {
-				t.Fatalf("rerun did not delete the kept account %s: %v", holder, cloud.deletedAccounts)
+			if want := []string{"setIamPolicy " + resource, "delete " + holder}; !reflect.DeepEqual(cloud.calls, want) {
+				t.Fatalf("rerun calls = %v, want the policy written before the kept account is deleted: %v", cloud.calls, want)
 			}
 		})
 	}
+}
+
+// policyHasMember reports whether any binding in policy holds member.
+func policyHasMember(policy *iamv1.Policy, member string) bool {
+	if policy == nil {
+		return false
+	}
+	for _, binding := range policy.Bindings {
+		for _, m := range binding.Members {
+			if m == member {
+				return true
+			}
+		}
+	}
+	return false
 }
