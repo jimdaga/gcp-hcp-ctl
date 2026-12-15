@@ -40,7 +40,12 @@ func servePreflightQuotaResponse(w http.ResponseWriter, r *http.Request) bool {
 	case "regional":
 		response = map[string]interface{}{"quotas": quotaTestMetricValues(true)}
 	case "project":
-		response = map[string]interface{}{"quotas": quotaTestMetricValues(false)}
+		// Compute projects.get also reports the project's default service
+		// account, which the IAM checks read; the fake ignores field masks.
+		response = map[string]interface{}{
+			"quotas":                quotaTestMetricValues(false),
+			"defaultServiceAccount": "123456789-compute@developer.gserviceaccount.com",
+		}
 	case "accounts":
 		response = map[string]interface{}{"accounts": []interface{}{}}
 	case "pools":

@@ -104,6 +104,12 @@ func (c *Client) GetDefaultComputeServiceAccount(ctx context.Context) (string, e
 	if err != nil {
 		return "", wrapAuthError("getting the default Compute Engine service account", err)
 	}
+	// An omitted field must not read as the standard default: callers would
+	// then plan, verify or tear down without knowing which account Compute
+	// Engine attaches to NodePool VMs.
+	if project.DefaultServiceAccount == "" {
+		return "", fmt.Errorf("getting the default Compute Engine service account: project %s returned no defaultServiceAccount", c.ProjectID)
+	}
 	return project.DefaultServiceAccount, nil
 }
 

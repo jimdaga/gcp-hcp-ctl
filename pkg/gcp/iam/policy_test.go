@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	cloudresourcemanager "google.golang.org/api/cloudresourcemanager/v1"
@@ -140,5 +141,47 @@ func TestAddServiceAccountPolicyMemberSkipsConditionalBindings(t *testing.T) {
 	}
 	if len(policy.Bindings) != 2 {
 		t.Fatalf("bindings = %d, want the member to join the unconditional binding", len(policy.Bindings))
+	}
+}
+
+// TestGetDefaultComputeServiceAccount checks the project default is read
+// from Compute Engine and that a response omitting it is an error rather
+// than an empty "standard default".
+func TestGetDefaultComputeServiceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+		wantErr          bool
+	}{
+		{name: "present", body: `{"defaultServiceAccount":"123456789-legacy@developer.gserviceaccount.com"}`, want: "123456789-legacy@developer.gserviceaccount.com"},
+		{name: "omitted", body: `{}`, wantErr: true},
+	} {
+		t.Run("When the field is "+tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/projects/test-project") {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if _, err := fmt.Fprint(w, tc.body); err != nil {
+					t.Errorf("writing response: %v", err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client, err := NewClient(context.Background(), "test-project", option.WithEndpoint(server.URL), option.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := client.GetDefaultComputeServiceAccount(t.Context())
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "no defaultServiceAccount") {
+					t.Fatalf("got %q, err = %v, want an omitted-field error", got, err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, err = %v, want %q", got, err, tc.want)
+			}
+		})
 	}
 }
