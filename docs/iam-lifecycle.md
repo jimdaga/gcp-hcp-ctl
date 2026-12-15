@@ -103,7 +103,10 @@ account, the worker actAs grants are applied to **both** accounts, the
 preview warns and names the project default, and the receipt records both
 grants. The Cluster still records the standard worker account, which is what
 the platform contract requires. A project default that does not exist blocks
-the run. `iam verify` expects the grants on the project default too, `iam
+the run, and so does a default owned by another project: worker grants
+address accounts in the customer project, so cross-project defaults are not
+supported — set the project default to an account in the project. `iam
+verify` reports a cross-project default as `DIVERGED`. `iam verify` expects the grants on the project default too, `iam
 update` converges them when it applies a new contract, and `iam destroy`
 strips this installation's members from it.
 
@@ -273,7 +276,10 @@ delete them while a grant may still be outstanding:
   kept;
 - if a shared account's IAM policy cannot be read, every component account is
   kept, because grants the installation may hold there are unknown. The run
-  reports the account; restore read access and re-run.
+  reports the account; restore read access and re-run;
+- if the project's default Compute Engine service account cannot be read,
+  every component account is kept, because any of them may be the default.
+  Grant `compute.projects.get` and re-run.
 
 A component account that is the project's current Compute Engine default is
 also kept — other VMs may boot with it — after this installation's grants

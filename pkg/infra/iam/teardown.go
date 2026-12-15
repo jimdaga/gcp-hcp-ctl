@@ -118,17 +118,28 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 	}
 
 	// 3. The component service accounts. Their IAM policies (the WIF
-	// bindings) vanish with them. Three cases keep an account instead:
+	// bindings) vanish with them. These cases keep an account instead:
 	//   - it is the project's current Compute Engine default: other VMs may
 	//     boot with it, so it is treated as shared and never deleted;
+	//   - the project default could not be read: any component account may
+	//     be it, so all are kept;
 	//   - its actAs grant on a shared account could not be stripped (step 2);
 	//   - a shared account's policy could not be read, so grants this
 	//     installation holds there are unknown.
 	// The last two keep the account so a rerun can still identify the
 	// grants through it; deleting it first would orphan them.
-	unreadable := strings.Join(manifest.UnreadableSharedAccounts, ", ")
-	if unreadable != "" {
-		failures = append(failures, fmt.Errorf("kept this installation's service accounts: the IAM policy of %s could not be read, so actAs grants the installation may hold there cannot be found once its accounts are deleted; restore read access and re-run iam destroy", unreadable))
+	// keepAll is why every component account must be kept this run, if any.
+	var keepAll string
+	if unreadable := strings.Join(manifest.UnreadableSharedAccounts, ", "); unreadable != "" {
+		keepAll = fmt.Sprintf("the IAM policy of %s could not be read, so actAs grants the installation may hold there cannot be found once its accounts are deleted; restore read access and re-run iam destroy", unreadable)
+		failures = append(failures, fmt.Errorf("kept this installation's service accounts: %s", keepAll))
+	}
+	if manifest.DefaultComputeUnknown {
+		reason := "the project's default Compute Engine service account could not be read and may be one of them; grant compute.projects.get and re-run iam destroy"
+		if keepAll == "" {
+			keepAll = reason
+		}
+		failures = append(failures, fmt.Errorf("kept this installation's service accounts: %s", reason))
 	}
 	keep := func(email, reason string) {
 		result.Kept = append(result.Kept, KeptResource{Kind: "serviceAccount", ID: email, Reason: reason})
@@ -145,8 +156,8 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 			keep(email, fmt.Sprintf("its actAs grant on %s could not be removed; re-run iam destroy", account))
 			continue
 		}
-		if unreadable != "" {
-			keep(email, fmt.Sprintf("the IAM policy of %s could not be read; restore read access and re-run iam destroy", unreadable))
+		if keepAll != "" {
+			keep(email, keepAll)
 			continue
 		}
 		resource := fmt.Sprintf("projects/%s/serviceAccounts/%s", manifest.ProjectID, email)

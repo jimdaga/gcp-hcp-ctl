@@ -590,6 +590,58 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 			t.Fatalf("worker members = %v; the standard worker grant must still be discovered", manifest.WorkerGrantMembers)
 		}
 	})
+
+	t.Run("When the project default cannot be read it should keep every component account until a rerun can read it", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		// The real default is a component account, but the lookup fails.
+		actualDefault := rendered.ServiceAccounts[1].Email
+		cloud.defaultComputeErr = &googleapi.Error{Code: 403, Message: "compute.projects.get denied"}
+
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !manifest.DefaultComputeUnknown {
+			t.Fatal("DefaultComputeUnknown = false, want the failed lookup recorded")
+		}
+		result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+		if err == nil || !strings.Contains(err.Error(), "compute.projects.get") {
+			t.Fatalf("err = %v, want teardown to report the unknown default", err)
+		}
+		if len(cloud.deletedAccounts) != 0 {
+			t.Fatalf("deleted %v while the project default was unknown", cloud.deletedAccounts)
+		}
+		if len(result.Kept) != len(rendered.ServiceAccounts) {
+			t.Fatalf("kept = %+v, want every component account", result.Kept)
+		}
+		if len(cloud.deletedRoles) != len(rendered.CustomRoles) || len(cloud.deletedPools) != 1 {
+			t.Fatalf("the rest of the teardown must proceed: roles=%v pools=%v", cloud.deletedRoles, cloud.deletedPools)
+		}
+
+		// Rerun once the default can be read: only the actual default is
+		// kept; every other component account is deleted.
+		cloud.defaultComputeErr = nil
+		cloud.defaultCompute = actualDefault
+		manifest, err = DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err = RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+		if err == nil || !strings.Contains(err.Error(), actualDefault) {
+			t.Fatalf("err = %v, want the kept project default reported", err)
+		}
+		if len(result.Kept) != 1 || result.Kept[0].ID != actualDefault {
+			t.Fatalf("kept = %+v, want only the actual default %s", result.Kept, actualDefault)
+		}
+		if len(cloud.deletedAccounts) != len(rendered.ServiceAccounts)-1 {
+			t.Fatalf("deleted = %v, want every component account except the default", cloud.deletedAccounts)
+		}
+		for _, deleted := range cloud.deletedAccounts {
+			if deleted == actualDefault {
+				t.Fatalf("deleted the project default %s", actualDefault)
+			}
+		}
+	})
 }
 
 // TestTeardownPreservesConditionalBindings checks stripping this

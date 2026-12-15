@@ -115,6 +115,11 @@ type TeardownManifest struct {
 	// discovery could not see, so teardown keeps the component accounts:
 	// deleting them would leave those grants where a rerun cannot find them.
 	UnreadableSharedAccounts []string `json:"unreadableSharedAccounts,omitempty"`
+	// DefaultComputeUnknown records that the project's Compute Engine
+	// default could not be read. It may be one of this installation's
+	// component accounts, which teardown must never delete, so teardown
+	// keeps every component account until a rerun can read it.
+	DefaultComputeUnknown bool `json:"defaultComputeUnknown,omitempty"`
 	// Unconfirmed are resources whose names resemble this installation's
 	// namespace but whose recorded identity does not prove ownership; they
 	// are reported for manual inspection and never removed.
@@ -288,10 +293,11 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
 	switch {
 	case err != nil:
+		manifest.DefaultComputeUnknown = true
 		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
 			Kind:   "defaultComputeServiceAccount",
 			ID:     "unknown",
-			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the project's listed accounts were still checked, but if the default lives outside this project, remove this installation's actAs members from it manually", err),
+			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the project's listed accounts were still checked for this installation's grants, but the installation's service accounts are kept until the default can be read (it may be one of them) — grant compute.projects.get and re-run", err),
 		})
 	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount && !plan.ServiceAccountInProject(defaultCompute, projectID, manifest.ProjectNumber):
 		// iam create refuses cross-project defaults, so no installation
