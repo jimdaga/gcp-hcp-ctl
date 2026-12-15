@@ -26,7 +26,7 @@ type teardownClient interface {
 // RemovedResource records one removed item.
 type RemovedResource struct {
 	// Kind is the resource kind (customRole, serviceAccount, provider,
-	// workloadIdentityPool, projectBinding, workerGrant).
+	// workloadIdentityPool, projectBinding, workerGrant, defaultComputeGrant).
 	Kind string `json:"kind"`
 	// ID is the resource identifier.
 	ID string `json:"id"`
@@ -73,11 +73,20 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 		}
 	}
 
-	// 2. This installation's members on the shared worker account.
+	// 2. This installation's members on the shared worker account and on
+	// the project's Compute Engine default account when it differs.
 	if len(manifest.WorkerGrantMembers) > 0 {
-		removed, err := stripWorkerMembers(ctx, cloud, manifest)
+		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, manifest.WorkerServiceAccount, manifest.WorkerGrantMembers, "workerGrant")
 		if err != nil {
-			failures = append(failures, err)
+			failures = append(failures, fmt.Errorf("stripping this installation's members from the worker service account: %w", err))
+		} else {
+			result.Removed = append(result.Removed, removed...)
+		}
+	}
+	if len(manifest.DefaultComputeGrantMembers) > 0 {
+		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, manifest.DefaultComputeServiceAccount, manifest.DefaultComputeGrantMembers, "defaultComputeGrant")
+		if err != nil {
+			failures = append(failures, fmt.Errorf("stripping this installation's members from the default Compute Engine service account: %w", err))
 		} else {
 			result.Removed = append(result.Removed, removed...)
 		}
@@ -138,26 +147,27 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 	return result, nil
 }
 
-// stripWorkerMembers removes exactly this installation's members from the
-// shared worker account's actAs binding. The policy is re-read at removal
-// time so grants that changed since discovery are preserved; only the
-// confirmed members are stripped, and sibling installations' members are
-// untouched. The worker account itself is never deleted.
-func stripWorkerMembers(ctx context.Context, cloud teardownClient, manifest *TeardownManifest) ([]RemovedResource, error) {
-	resource := fmt.Sprintf("projects/%s/serviceAccounts/%s", manifest.ProjectID, manifest.WorkerServiceAccount)
+// stripActAsMembers removes exactly this installation's members from a
+// shared account's actAs binding (the worker account or the project's
+// Compute Engine default). The policy is re-read at removal time so grants
+// that changed since discovery are preserved; only the confirmed members are
+// stripped, and sibling installations' members are untouched. The account
+// itself is never deleted.
+func stripActAsMembers(ctx context.Context, cloud teardownClient, projectID, account string, members []string, kind string) ([]RemovedResource, error) {
+	resource := fmt.Sprintf("projects/%s/serviceAccounts/%s", projectID, account)
 	policy, err := cloud.GetServiceAccountIAMPolicy(ctx, resource)
 	if err != nil {
 		if isNotFoundError(err) {
 			// The account is gone; its grants vanished with it.
 			return nil, nil
 		}
-		return nil, fmt.Errorf("reading worker service-account IAM policy: %w", err)
+		return nil, fmt.Errorf("reading service-account IAM policy: %w", err)
 	}
 	if policy == nil {
 		return nil, nil
 	}
-	targets := make(map[string]bool, len(manifest.WorkerGrantMembers))
-	for _, member := range manifest.WorkerGrantMembers {
+	targets := make(map[string]bool, len(members))
+	for _, member := range members {
 		targets[member] = true
 	}
 	var removed []RemovedResource
@@ -170,7 +180,7 @@ func stripWorkerMembers(ctx context.Context, cloud teardownClient, manifest *Tea
 		for _, member := range binding.Members {
 			if targets[member] {
 				changed = true
-				removed = append(removed, RemovedResource{Kind: "workerGrant", ID: member})
+				removed = append(removed, RemovedResource{Kind: kind, ID: member})
 				continue
 			}
 			kept = append(kept, member)
@@ -181,7 +191,7 @@ func stripWorkerMembers(ctx context.Context, cloud teardownClient, manifest *Tea
 		return nil, nil
 	}
 	if err := cloud.SetServiceAccountIAMPolicy(ctx, resource, policy); err != nil {
-		return nil, fmt.Errorf("stripping this installation's members from the worker service account: %w", err)
+		return nil, err
 	}
 	return removed, nil
 }

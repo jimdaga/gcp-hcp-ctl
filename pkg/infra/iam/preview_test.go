@@ -106,15 +106,36 @@ type fakePreviewCloud struct {
 	providerErr    error
 	permissions    map[string]iamv1.Permission
 	permissionsErr error
+	// defaultCompute overrides the project's Compute Engine default account;
+	// empty serves the standard PROJECT_NUMBER-compute account.
+	defaultCompute    string
+	defaultComputeErr error
+	// defaultAccount and defaultAccountErr answer reads of a non-standard
+	// defaultCompute account.
+	defaultAccount    *iamv1.ServiceAccount
+	defaultAccountErr error
 }
 
 func (f *fakePreviewCloud) GetProjectNumber(_ context.Context) (int64, error) {
 	return f.projectNumber, nil
 }
 
+func (f *fakePreviewCloud) GetDefaultComputeServiceAccount(_ context.Context) (string, error) {
+	if f.defaultComputeErr != nil {
+		return "", f.defaultComputeErr
+	}
+	if f.defaultCompute != "" {
+		return f.defaultCompute, nil
+	}
+	return fmt.Sprintf("%d-compute@developer.gserviceaccount.com", f.projectNumber), nil
+}
+
 func (f *fakePreviewCloud) GetServiceAccountByEmail(_ context.Context, email string) (*iamv1.ServiceAccount, error) {
 	if email == "123456789-compute@developer.gserviceaccount.com" {
 		return f.workerAccount, f.workerErr
+	}
+	if f.defaultCompute != "" && email == f.defaultCompute {
+		return f.defaultAccount, f.defaultAccountErr
 	}
 	err, found := f.accounts[email]
 	if !found {
@@ -717,4 +738,84 @@ func TestPreviewMinorVersionRefusesUnavailableLatest(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not currently available") || preview != nil {
 		t.Fatalf("preview = %v, error = %v, want newest release to fail closed", preview, err)
 	}
+}
+
+// legacyDefaultCompute is a legacy Developers Console default Compute
+// account: some older projects report it as the Compute Engine default
+// instead of the standard PROJECT_NUMBER-compute account.
+const legacyDefaultCompute = "123456789-0e9slvv63c1s4tqgsbsqlv8imruusjr9@developer.gserviceaccount.com"
+
+// TestPreviewProjectDefaultCompute checks the preview discovers the project's
+// Compute Engine default account and plans the worker grants on it when it is
+// not the standard account. NodePool VMs boot with the project default, so
+// planning only on the standard account leaves CAPG unable to create VMs.
+func TestPreviewProjectDefaultCompute(t *testing.T) {
+	t.Run("When the project default is the standard account it should plan no extra grants", func(t *testing.T) {
+		server, _ := previewCatalog(t, false)
+		preview, err := runPreview(t, server, baselineCloud(t), fakeServiceChecker{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preview.Worker.ProjectDefault != nil || preview.Plan.DefaultComputeServiceAccount != "" {
+			t.Fatalf("unexpected project default finding: %+v plan=%q", preview.Worker.ProjectDefault, preview.Plan.DefaultComputeServiceAccount)
+		}
+		for _, grant := range preview.Plan.WorkerServiceAccountGrants {
+			if grant.OnServiceAccount != preview.Plan.WorkerServiceAccount {
+				t.Fatalf("grant on %s, want only the worker account", grant.OnServiceAccount)
+			}
+		}
+	})
+
+	t.Run("When the project default is a legacy account it should plan grants on it and warn", func(t *testing.T) {
+		server, _ := previewCatalog(t, false)
+		cloud := baselineCloud(t)
+		cloud.defaultCompute = legacyDefaultCompute
+		cloud.defaultAccount = &iamv1.ServiceAccount{Email: legacyDefaultCompute, UniqueId: "legacy-uid"}
+		preview, err := runPreview(t, server, cloud, fakeServiceChecker{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !preview.Ready {
+			t.Fatalf("preview blocked: %v", preview.Blocking)
+		}
+		finding := preview.Worker.ProjectDefault
+		if finding == nil || finding.Email != legacyDefaultCompute || finding.Status != "EXISTS" || finding.UniqueID != "legacy-uid" {
+			t.Fatalf("project default finding = %+v", finding)
+		}
+		onDefault := 0
+		for _, grant := range preview.Plan.WorkerServiceAccountGrants {
+			if grant.OnServiceAccount == legacyDefaultCompute {
+				onDefault++
+			}
+		}
+		if onDefault == 0 || onDefault*2 != len(preview.Plan.WorkerServiceAccountGrants) {
+			t.Fatalf("grants on project default = %d of %d, want half", onDefault, len(preview.Plan.WorkerServiceAccountGrants))
+		}
+		if !strings.Contains(strings.Join(preview.Warnings, "\n"), legacyDefaultCompute) {
+			t.Fatalf("warnings %v do not name the project default", preview.Warnings)
+		}
+	})
+
+	t.Run("When the project default account does not exist it should block", func(t *testing.T) {
+		server, _ := previewCatalog(t, false)
+		cloud := baselineCloud(t)
+		cloud.defaultCompute = legacyDefaultCompute
+		cloud.defaultAccountErr = &googleapi.Error{Code: 404, Message: "not found"}
+		preview, err := runPreview(t, server, cloud, fakeServiceChecker{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preview.Ready || preview.Worker.ProjectDefault == nil || preview.Worker.ProjectDefault.Status != "MISSING" {
+			t.Fatalf("ready=%v finding=%+v blocking=%v", preview.Ready, preview.Worker.ProjectDefault, preview.Blocking)
+		}
+	})
+
+	t.Run("When the project default cannot be read it should fail", func(t *testing.T) {
+		server, _ := previewCatalog(t, false)
+		cloud := baselineCloud(t)
+		cloud.defaultComputeErr = &googleapi.Error{Code: 403, Message: "compute.projects.get denied"}
+		if _, err := runPreview(t, server, cloud, fakeServiceChecker{}); err == nil || !strings.Contains(err.Error(), "default Compute Engine service account") {
+			t.Fatalf("err = %v, want default Compute Engine service account read error", err)
+		}
+	})
 }

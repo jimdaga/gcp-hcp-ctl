@@ -86,6 +86,26 @@ contract is resolved and the plan is rendered — stdout by default,
 resolution) exit without a receipt: the run has not yet decided anything
 about the project. **Keep the receipt**: `cluster create` consumes it.
 
+#### The project's default Compute Engine service account
+
+NodePool VMs do not name a service account, so Compute Engine attaches the
+project's default (`gcloud compute project-info describe
+--format='value(defaultServiceAccount)'`). In most projects that is the
+standard `PROJECT_NUMBER-compute@developer.gserviceaccount.com` worker account
+the contract grants actAs on. Older projects, and projects whose default was
+changed, report a different account — for example a legacy
+`PROJECT_NUMBER-<hash>@developer.gserviceaccount.com`. Without actAs on that
+account, CAPG fails every VM create with `SERVICE_ACCOUNT_ACCESS_DENIED`.
+
+`iam create` reads the project default (this needs `compute.projects.get`,
+for example `roles/compute.viewer`). When it differs from the standard worker
+account, the worker actAs grants are applied to **both** accounts, the
+preview warns and names the project default, and the receipt records both
+grants. The Cluster still records the standard worker account, which is what
+the platform contract requires. A project default that does not exist blocks
+the run. `iam verify` and `iam update` expect the grants on the project
+default too, and `iam destroy` strips this installation's members from it.
+
 #### Choosing an infra ID
 
 The infra ID names the installation and everything derived from it: the
@@ -203,7 +223,8 @@ removed (`--yes` skips the prompt for automation). Removal is convergent —
 re-running after a partial failure completes the remainder — and ordered:
 
 1. project bindings on the installation's roles,
-2. this installation's members on the shared worker service account,
+2. this installation's members on the shared worker service account (and on
+   the project's default Compute Engine service account when it differs),
 3. the component service accounts,
 4. the workload identity providers, then the pools,
 5. the custom roles, last, once nothing references them.
@@ -212,7 +233,11 @@ Two safety properties are guaranteed:
 
 - **The shared default Compute worker service account is never deleted.**
   Only this installation's members are stripped from its policy; sibling
-  installations in the same project keep their grants.
+  installations in the same project keep their grants. The same holds for
+  the project's default Compute Engine service account when it differs. If
+  the project default cannot be read (for example, the Compute API is
+  disabled), it is listed as unconfirmed for manual inspection and the rest
+  of the teardown proceeds.
 - **Soft-deleted (tombstoned) roles and pools are listed for visibility but
   not touched** — they are already gone, and their names stay reserved by
   Google regardless.

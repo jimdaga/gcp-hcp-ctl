@@ -773,3 +773,63 @@ func TestReportVerificationStructured(t *testing.T) {
 		t.Fatalf("missing inSync in:\n%s", out.String())
 	}
 }
+
+// TestVerifyProjectDefaultCompute checks verification expects the worker
+// grants on the project's Compute Engine default account when it is not the
+// standard worker account: a cluster created before the CLI granted it there
+// has NodePools whose VMs cannot boot, and verify must surface that.
+func TestVerifyProjectDefaultCompute(t *testing.T) {
+	defaultResource := "projects/test-project/serviceAccounts/" + legacyDefaultCompute
+
+	t.Run("When the project default lacks the grants it should report them missing", func(t *testing.T) {
+		cluster, templates, rendered := verifyFixture(t)
+		cloud := inSyncCloud(t, rendered)
+		cloud.defaultCompute = legacyDefaultCompute
+		verification, err := runVerify(t, cluster, templates, cloud)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verification.InSync {
+			t.Fatal("verification is in sync, want missing grants on the project default")
+		}
+		missing := 0
+		for _, grant := range verification.Grants {
+			if grant.On == legacyDefaultCompute {
+				if grant.Status != StatusMissing {
+					t.Errorf("grant %+v status = %s, want missing", grant, grant.Status)
+				}
+				missing++
+			}
+		}
+		if missing != len(rendered.WorkerServiceAccountGrants) {
+			t.Fatalf("missing grants on project default = %d, want %d", missing, len(rendered.WorkerServiceAccountGrants))
+		}
+	})
+
+	t.Run("When the project default holds the grants it should be in sync", func(t *testing.T) {
+		cluster, templates, rendered := verifyFixture(t)
+		cloud := inSyncCloud(t, rendered)
+		cloud.defaultCompute = legacyDefaultCompute
+		policy := &iamv1.Policy{}
+		for _, grant := range rendered.WorkerServiceAccountGrants {
+			policy.Bindings = append(policy.Bindings, &iamv1.Binding{Role: grant.Role, Members: []string{grant.Member}})
+		}
+		cloud.accountPolicies[defaultResource] = policy
+		verification, err := runVerify(t, cluster, templates, cloud)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !verification.InSync {
+			t.Fatalf("verification drift: %+v", verification.Grants)
+		}
+	})
+
+	t.Run("When the project default cannot be read it should fail", func(t *testing.T) {
+		cluster, templates, rendered := verifyFixture(t)
+		cloud := inSyncCloud(t, rendered)
+		cloud.defaultComputeErr = errors.New("compute.projects.get denied")
+		if _, err := runVerify(t, cluster, templates, cloud); err == nil || !strings.Contains(err.Error(), "default Compute Engine service account") {
+			t.Fatalf("err = %v, want default Compute Engine service account read error", err)
+		}
+	})
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/openshift-online/gcp-hcp-ctl/pkg/gcp/apierror"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/cloudresourcemanager/v1"
+	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/iam/v1"
 	"google.golang.org/api/option"
 )
@@ -40,6 +41,7 @@ type Client struct {
 	ProjectID   string
 	iamService  *iam.Service
 	crmService  *cloudresourcemanager.Service
+	compute     *compute.Service
 	credentials *google.Credentials
 }
 
@@ -66,10 +68,16 @@ func NewClient(ctx context.Context, projectID string, opts ...option.ClientOptio
 	if err != nil {
 		return nil, wrapAuthError("creating Cloud Resource Manager client", err)
 	}
+	computeOpts := append([]option.ClientOption{option.WithScopes(compute.ComputeReadonlyScope)}, opts...)
+	computeService, err := compute.NewService(ctx, computeOpts...)
+	if err != nil {
+		return nil, wrapAuthError("creating Compute Engine client", err)
+	}
 	return &Client{
 		ProjectID:   projectID,
 		iamService:  iamService,
 		crmService:  crmService,
+		compute:     computeService,
 		credentials: credentials,
 	}, nil
 }
@@ -85,6 +93,18 @@ func (c *Client) GetProjectNumber(ctx context.Context) (int64, error) {
 		return 0, wrapAuthError("getting project number", err)
 	}
 	return project.ProjectNumber, nil
+}
+
+// GetDefaultComputeServiceAccount returns the service account Compute Engine
+// attaches to instances that request the "default" account. It is usually
+// PROJECT_NUMBER-compute@developer.gserviceaccount.com, but older projects
+// and projects whose default was changed report a different account.
+func (c *Client) GetDefaultComputeServiceAccount(ctx context.Context) (string, error) {
+	project, err := c.compute.Projects.Get(c.ProjectID).Fields("defaultServiceAccount").Context(ctx).Do()
+	if err != nil {
+		return "", wrapAuthError("getting the default Compute Engine service account", err)
+	}
+	return project.DefaultServiceAccount, nil
 }
 
 // GetProjectIAMPolicy retrieves the IAM policy for the configured project.

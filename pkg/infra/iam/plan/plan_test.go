@@ -398,3 +398,107 @@ func reverseRoleBindings(in []gcpv1.WIFConfigRoleBinding) []gcpv1.WIFConfigRoleB
 	}
 	return out
 }
+
+// legacyDefault is a legacy Developers Console default Compute account, as
+// seen on older projects whose Compute Engine default is not the standard
+// PROJECT_NUMBER-compute account.
+const legacyDefault = "123456789-0e9slvv63c1s4tqgsbsqlv8imruusjr9@developer.gserviceaccount.com"
+
+// TestBuildProjectDefaultComputeAccount checks that worker grants also land
+// on the project's Compute Engine default account when it differs, because
+// NodePool VMs boot with the project default.
+func TestBuildProjectDefaultComputeAccount(t *testing.T) {
+	standard := buildBaseline(t)
+
+	t.Run("When the project default is a different account it should grant actAs on both", func(t *testing.T) {
+		input := goldenInput()
+		input.DefaultComputeServiceAccount = legacyDefault
+		plan, err := Build(loadBaseline(t).Spec, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.DefaultComputeServiceAccount != legacyDefault {
+			t.Fatalf("DefaultComputeServiceAccount = %q, want %q", plan.DefaultComputeServiceAccount, legacyDefault)
+		}
+		if plan.WorkerServiceAccount != input.WorkerServiceAccount {
+			t.Fatalf("WorkerServiceAccount = %q; the contract worker account must not change", plan.WorkerServiceAccount)
+		}
+		if got, want := len(plan.WorkerServiceAccountGrants), 2*len(standard.WorkerServiceAccountGrants); got != want {
+			t.Fatalf("worker grants = %d, want %d", got, want)
+		}
+		onWorker, onDefault := map[string]bool{}, map[string]bool{}
+		for _, grant := range plan.WorkerServiceAccountGrants {
+			switch grant.OnServiceAccount {
+			case input.WorkerServiceAccount:
+				onWorker[grant.Member+grant.Role] = true
+			case legacyDefault:
+				onDefault[grant.Member+grant.Role] = true
+			default:
+				t.Fatalf("grant on unexpected account %s", grant.OnServiceAccount)
+			}
+		}
+		if !reflect.DeepEqual(onWorker, onDefault) {
+			t.Fatalf("grants differ between accounts: worker %v, default %v", onWorker, onDefault)
+		}
+		for _, grant := range standard.WorkerServiceAccountGrants {
+			if !onDefault[grant.Member+grant.Role] {
+				t.Errorf("project default is missing %s %s", grant.Member, grant.Role)
+			}
+		}
+	})
+
+	t.Run("When the project default is the standard account it should render the standard plan", func(t *testing.T) {
+		input := goldenInput()
+		input.DefaultComputeServiceAccount = input.WorkerServiceAccount
+		plan, err := Build(loadBaseline(t).Spec, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.DefaultComputeServiceAccount != "" {
+			t.Fatalf("DefaultComputeServiceAccount = %q, want empty", plan.DefaultComputeServiceAccount)
+		}
+		got, err := plan.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := standard.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("fingerprint changed for a standard project: %s != %s", got, want)
+		}
+	})
+
+	t.Run("When the project default differs it should change the fingerprint", func(t *testing.T) {
+		input := goldenInput()
+		input.DefaultComputeServiceAccount = legacyDefault
+		plan, err := Build(loadBaseline(t).Spec, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := plan.Fingerprint()
+		want, _ := standard.Fingerprint()
+		if got == want {
+			t.Fatal("fingerprint must bind the project default account grants")
+		}
+	})
+
+	t.Run("When the project default is a user-managed account it should accept it", func(t *testing.T) {
+		input := goldenInput()
+		input.DefaultComputeServiceAccount = "custom-default@my-project.iam.gserviceaccount.com"
+		if _, err := Build(loadBaseline(t).Spec, input); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, bad := range []string{"not-an-email", "x@example.com", "Upper@developer.gserviceaccount.com"} {
+		t.Run("When the project default is "+bad+" it should fail closed", func(t *testing.T) {
+			input := goldenInput()
+			input.DefaultComputeServiceAccount = bad
+			if _, err := Build(loadBaseline(t).Spec, input); err == nil || !strings.Contains(err.Error(), "default Compute Engine service account") {
+				t.Fatalf("err = %v, want default Compute Engine service account validation error", err)
+			}
+		})
+	}
+}

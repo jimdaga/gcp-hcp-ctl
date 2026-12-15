@@ -84,6 +84,16 @@ var callerCategories = []callerCategory{
 			"resourcemanager.projects.setIamPolicy",
 		},
 	},
+	{
+		// The planner reads the project's Compute Engine default account:
+		// NodePool VMs boot with it, so the worker actAs grants must target
+		// it when it is not the standard PROJECT_NUMBER-compute account.
+		name: "Compute Engine default service account lookup",
+		role: "roles/compute.viewer",
+		permissions: []string{
+			"compute.projects.get",
+		},
+	},
 }
 
 // CheckCallerPermissions verifies that the calling principal has the IAM
@@ -100,8 +110,8 @@ func CheckCallerPermissions(ctx context.Context, cloud callerPermissionTester) C
 	granted, err := cloud.TestCallerPermissions(ctx, all)
 	if err != nil {
 		return CallerPermissionCheck{
-			Blocking: []string{fmt.Sprintf("cannot verify caller permissions for 'iam create' - %v. This doesn't mean you're missing permissions. Please verify with your GCP administrator that you have the required roles (roles/iam.roleAdmin, roles/iam.serviceAccountAdmin, roles/iam.workloadIdentityPoolAdmin, roles/resourcemanager.projectIamAdmin) or that the Cloud Resource Manager API is enabled.", err)},
-			Warnings: []string{fmt.Sprintf("We couldn't verify your IAM permissions for 'iam create' - %v. This doesn't mean you're missing permissions. Please verify with your GCP administrator that you have the required roles (roles/iam.roleAdmin, roles/iam.serviceAccountAdmin, roles/iam.workloadIdentityPoolAdmin, roles/resourcemanager.projectIamAdmin) or that the Cloud Resource Manager API is enabled.", err)},
+			Blocking: []string{fmt.Sprintf("cannot verify caller permissions for 'iam create' - %v. This doesn't mean you're missing permissions. Please verify with your GCP administrator that you have the required roles (roles/iam.roleAdmin, roles/iam.serviceAccountAdmin, roles/iam.workloadIdentityPoolAdmin, roles/resourcemanager.projectIamAdmin, roles/compute.viewer) or that the Cloud Resource Manager API is enabled.", err)},
+			Warnings: []string{fmt.Sprintf("We couldn't verify your IAM permissions for 'iam create' - %v. This doesn't mean you're missing permissions. Please verify with your GCP administrator that you have the required roles (roles/iam.roleAdmin, roles/iam.serviceAccountAdmin, roles/iam.workloadIdentityPoolAdmin, roles/resourcemanager.projectIamAdmin, roles/compute.viewer) or that the Cloud Resource Manager API is enabled.", err)},
 			Error:    apierror.From(err),
 		}
 	}

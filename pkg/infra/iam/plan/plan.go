@@ -28,6 +28,13 @@ type Input struct {
 	// for the customer project. It is never created, deleted or granted
 	// project-wide roles.
 	WorkerServiceAccount string
+	// DefaultComputeServiceAccount is the account Compute Engine actually
+	// attaches to instances that do not name one (the project's
+	// defaultServiceAccount). NodePool VMs boot with it, so the worker
+	// grants must land on it. Empty or equal to WorkerServiceAccount when the
+	// project default is the standard account; otherwise every worker grant
+	// is rendered on both accounts.
+	DefaultComputeServiceAccount string
 	// OIDCIssuerURL is the installation-specific OIDC issuer.
 	OIDCIssuerURL string
 	// SourceReference is the verified contract reference the plan renders.
@@ -49,6 +56,10 @@ type Plan struct {
 	SourceReference gcpv1.WIFConfigTemplateReference `json:"sourceReference"`
 	// WorkerServiceAccount is the exact default Compute service-account email.
 	WorkerServiceAccount string `json:"workerServiceAccount"`
+	// DefaultComputeServiceAccount is the project's Compute Engine default
+	// account when it differs from WorkerServiceAccount; empty otherwise, so
+	// plans for standard projects keep their fingerprint.
+	DefaultComputeServiceAccount string `json:"defaultComputeServiceAccount,omitempty"`
 	// OIDCIssuerURL is the installation-specific OIDC issuer.
 	OIDCIssuerURL string `json:"oidcIssuerURL"`
 	// CustomRoles are the installation-owned custom roles to create.
@@ -63,7 +74,8 @@ type Plan struct {
 	ProjectRoleBindings []ProjectRoleBinding `json:"projectRoleBindings"`
 	// WorkloadIdentityBindings grant guest federation access to component accounts.
 	WorkloadIdentityBindings []WorkloadIdentityBinding `json:"workloadIdentityBindings"`
-	// WorkerServiceAccountGrants grant actAs on the exact worker account.
+	// WorkerServiceAccountGrants grant actAs on the exact worker account and,
+	// when it differs, on the project's Compute Engine default account.
 	WorkerServiceAccountGrants []WorkerServiceAccountGrant `json:"workerServiceAccountGrants"`
 }
 
@@ -138,7 +150,8 @@ type WorkerServiceAccountGrant struct {
 	Member string `json:"member"`
 	// Role is always roles/iam.serviceAccountUser.
 	Role string `json:"role"`
-	// OnServiceAccount is the exact worker account.
+	// OnServiceAccount is the exact worker account, or the project's Compute
+	// Engine default account when it differs.
 	OnServiceAccount string `json:"onServiceAccount"`
 }
 
@@ -193,6 +206,11 @@ var (
 	projectIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 	// digestPattern bounds contract reference digests.
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	// serviceAccountEmailPattern bounds the Compute Engine default account.
+	// Google-managed defaults live in developer.gserviceaccount.com (including
+	// legacy PROJECT_NUMBER-<hash> accounts); a replaced default is a
+	// user-managed iam.gserviceaccount.com account.
+	serviceAccountEmailPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}@([a-z][a-z0-9-]{4,28}[a-z0-9]\.iam|developer)\.gserviceaccount\.com$`)
 )
 
 // Build renders the contract into the exact resources and grants for the
@@ -289,16 +307,21 @@ func Build(spec gcpv1.WIFConfigTemplateSpec, input Input) (*Plan, error) {
 			return nil, fmt.Errorf("workload identity %s: rendered identifier %s is not a valid workload identity ID", name, id)
 		}
 	}
+	defaultCompute := input.DefaultComputeServiceAccount
+	if defaultCompute == input.WorkerServiceAccount {
+		defaultCompute = ""
+	}
 	plan := &Plan{
-		InfraID:                  input.InfraID,
-		ProjectID:                input.ProjectID,
-		ProjectNumber:            input.ProjectNumber,
-		SchemaVersion:            spec.SchemaVersion,
-		SourceReference:          input.SourceReference,
-		WorkerServiceAccount:     input.WorkerServiceAccount,
-		OIDCIssuerURL:            input.OIDCIssuerURL,
-		WorkloadIdentityPool:     pool,
-		WorkloadIdentityProvider: WorkloadIdentityProvider{ID: provider, IssuerURL: input.OIDCIssuerURL, Audience: Audience, SubjectMapping: SubjectMapping},
+		InfraID:                      input.InfraID,
+		ProjectID:                    input.ProjectID,
+		ProjectNumber:                input.ProjectNumber,
+		SchemaVersion:                spec.SchemaVersion,
+		SourceReference:              input.SourceReference,
+		WorkerServiceAccount:         input.WorkerServiceAccount,
+		DefaultComputeServiceAccount: defaultCompute,
+		OIDCIssuerURL:                input.OIDCIssuerURL,
+		WorkloadIdentityPool:         pool,
+		WorkloadIdentityProvider:     WorkloadIdentityProvider{ID: provider, IssuerURL: input.OIDCIssuerURL, Audience: Audience, SubjectMapping: SubjectMapping},
 	}
 	for _, role := range roles {
 		plan.CustomRoles = append(plan.CustomRoles, role)
@@ -372,17 +395,29 @@ func Build(spec gcpv1.WIFConfigTemplateSpec, input Input) (*Plan, error) {
 				Role:             grant.Role,
 				OnServiceAccount: input.WorkerServiceAccount,
 			})
+			// Compute Engine attaches the project default to NodePool VMs,
+			// not the contract worker account, when the two differ. The
+			// same actAs grant on the default is what lets the VMs boot.
+			if defaultCompute != "" {
+				plan.WorkerServiceAccountGrants = append(plan.WorkerServiceAccountGrants, WorkerServiceAccountGrant{
+					Member:           "serviceAccount:" + account.Email,
+					Role:             grant.Role,
+					OnServiceAccount: defaultCompute,
+				})
+			}
 		}
 	}
-	// Member is the primary key; Role breaks ties when one member receives
-	// several roles, so the order never depends on ServiceAccountRoleBindings
-	// order.
+	// Member is the primary key; Role then OnServiceAccount break ties, so
+	// the order never depends on ServiceAccountRoleBindings order.
 	sort.Slice(plan.WorkerServiceAccountGrants, func(i, j int) bool {
 		a, b := plan.WorkerServiceAccountGrants[i], plan.WorkerServiceAccountGrants[j]
 		if a.Member != b.Member {
 			return a.Member < b.Member
 		}
-		return a.Role < b.Role
+		if a.Role != b.Role {
+			return a.Role < b.Role
+		}
+		return a.OnServiceAccount < b.OnServiceAccount
 	})
 	return plan, nil
 }
@@ -403,6 +438,9 @@ func validateInput(input Input) error {
 	}
 	if want := fmt.Sprintf("%s-compute@developer.gserviceaccount.com", input.ProjectNumber); input.WorkerServiceAccount != want {
 		return fmt.Errorf("worker service account must be the exact default Compute account %s", want)
+	}
+	if input.DefaultComputeServiceAccount != "" && !serviceAccountEmailPattern.MatchString(input.DefaultComputeServiceAccount) {
+		return fmt.Errorf("default Compute Engine service account %q is not a valid service-account email", input.DefaultComputeServiceAccount)
 	}
 	issuer, err := url.Parse(input.OIDCIssuerURL)
 	if err != nil || issuer.Scheme != "https" || issuer.Hostname() == "" {

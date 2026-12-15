@@ -19,10 +19,24 @@ type fakeDiscoverCloud struct {
 	providers       map[string][]*iamv1.WorkloadIdentityPoolProvider
 	projectPolicy   *cloudresourcemanager.Policy
 	accountPolicies map[string]*iamv1.Policy
+	// defaultCompute overrides the project's Compute Engine default account;
+	// empty serves the standard PROJECT_NUMBER-compute account.
+	defaultCompute    string
+	defaultComputeErr error
 }
 
 func (f *fakeDiscoverCloud) GetProjectNumber(context.Context) (int64, error) {
 	return f.projectNumber, nil
+}
+
+func (f *fakeDiscoverCloud) GetDefaultComputeServiceAccount(context.Context) (string, error) {
+	if f.defaultComputeErr != nil {
+		return "", f.defaultComputeErr
+	}
+	if f.defaultCompute != "" {
+		return f.defaultCompute, nil
+	}
+	return fmt.Sprintf("%d-compute@developer.gserviceaccount.com", f.projectNumber), nil
 }
 
 func (f *fakeDiscoverCloud) ListProjectRoles(context.Context) ([]*iamv1.Role, error) {

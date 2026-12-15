@@ -175,6 +175,12 @@ func renderManifest(w io.Writer, manifest *TeardownManifest) error {
 	for _, member := range manifest.WorkerGrantMembers {
 		lines = append(lines, "  "+member)
 	}
+	if manifest.DefaultComputeServiceAccount != "" {
+		lines = append(lines, fmt.Sprintf("Project default Compute Engine service account (never deleted) members to strip from %s (%d):", manifest.DefaultComputeServiceAccount, len(manifest.DefaultComputeGrantMembers)))
+		for _, member := range manifest.DefaultComputeGrantMembers {
+			lines = append(lines, "  "+member)
+		}
+	}
 	if len(manifest.Unconfirmed) > 0 {
 		lines = append(lines, fmt.Sprintf("Name-matched but NOT identity-confirmed (%d, never removed by this command — inspect manually):", len(manifest.Unconfirmed)))
 		for _, resource := range manifest.Unconfirmed {

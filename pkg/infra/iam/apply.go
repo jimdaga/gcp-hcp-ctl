@@ -260,23 +260,24 @@ func applyWorkloadIdentityBindings(ctx context.Context, preview *Preview, cloud 
 }
 
 // applyWorkerGrants grants the component accounts actAs on the exact default
-// Compute worker account. Never project-wide.
+// Compute worker account and, when it differs, on the project's Compute
+// Engine default account. Never project-wide.
 func applyWorkerGrants(ctx context.Context, preview *Preview, cloud applyClient, receipt *Receipt, logger logr.Logger) error {
-	workerResource := fmt.Sprintf("projects/%s/serviceAccounts/%s", preview.ProjectID, preview.Plan.WorkerServiceAccount)
 	for _, grant := range preview.Plan.WorkerServiceAccountGrants {
+		resource := fmt.Sprintf("projects/%s/serviceAccounts/%s", preview.ProjectID, grant.OnServiceAccount)
 		var added []string
 		if err := retryWithBackoff(ctx, logger, "grantWorkerActAs", func() error {
 			var err error
-			added, err = cloud.AddServiceAccountIAMRoles(ctx, workerResource, grant.Member, []string{grant.Role})
+			added, err = cloud.AddServiceAccountIAMRoles(ctx, resource, grant.Member, []string{grant.Role})
 			return err
 		}); err != nil {
-			return fmt.Errorf("granting %s on the worker service account: %w", grant.Member, err)
+			return fmt.Errorf("granting %s on the worker service account %s: %w", grant.Member, grant.OnServiceAccount, err)
 		}
 		state := ReceiptPreexisting
 		if slices.Contains(added, grant.Role) {
 			state = ReceiptCreated
 		}
-		receipt.record(ReceiptGrant, fmt.Sprintf("%s as %s on %s", grant.Member, grant.Role, preview.Plan.WorkerServiceAccount), state, "")
+		receipt.record(ReceiptGrant, fmt.Sprintf("%s as %s on %s", grant.Member, grant.Role, grant.OnServiceAccount), state, "")
 	}
 	return nil
 }

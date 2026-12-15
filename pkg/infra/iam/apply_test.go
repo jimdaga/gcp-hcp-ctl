@@ -505,3 +505,36 @@ func TestConvergeRole(t *testing.T) {
 		}
 	})
 }
+
+// TestApplyWorkerGrantsOnProjectDefault checks apply grants actAs on the
+// project's Compute Engine default account, in addition to the contract
+// worker account, when the two differ, and records both in the receipt.
+func TestApplyWorkerGrantsOnProjectDefault(t *testing.T) {
+	cloud := newFakeApplyCloud(t)
+	cloud.defaultCompute = legacyDefaultCompute
+	cloud.defaultAccount = &iamv1.ServiceAccount{Email: legacyDefaultCompute}
+	preview := applyFromCatalog(t, cloud)
+	if !preview.Ready {
+		t.Fatalf("preview blocked: %v", preview.Blocking)
+	}
+	receipt := newReceipt(preview)
+	if err := apply(t.Context(), preview, cloud, receipt, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	workerResource := fmt.Sprintf("projects/%s/serviceAccounts/%s", preview.ProjectID, preview.Plan.WorkerServiceAccount)
+	defaultResource := fmt.Sprintf("projects/%s/serviceAccounts/%s", preview.ProjectID, legacyDefaultCompute)
+	for _, grant := range preview.Plan.WorkerServiceAccountGrants {
+		for _, resource := range []string{workerResource, defaultResource} {
+			if !cloud.granted[resource+"|"+grant.Member+"|"+grant.Role] {
+				t.Errorf("%s not granted %s on %s", grant.Member, grant.Role, resource)
+			}
+		}
+	}
+	data, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "on "+legacyDefaultCompute) {
+		t.Errorf("receipt does not record the project default grants: %s", data)
+	}
+}

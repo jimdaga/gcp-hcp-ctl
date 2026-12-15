@@ -34,6 +34,15 @@ func renderPreview(w io.Writer, preview *Preview) error {
 	if err := write("Worker service account: %s: %s\n", preview.Worker.Email, worker); err != nil {
 		return err
 	}
+	if def := preview.Worker.ProjectDefault; def != nil {
+		status := def.Status
+		if def.UniqueID != "" {
+			status = fmt.Sprintf("%s (unique ID: %s)", status, def.UniqueID)
+		}
+		if err := write("Project default Compute Engine service account (NodePool VMs boot with it; worker grants applied here too): %s: %s\n", def.Email, status); err != nil {
+			return err
+		}
+	}
 	if err := write("OIDC issuer: %s\n", preview.Plan.OIDCIssuerURL); err != nil {
 		return err
 	}

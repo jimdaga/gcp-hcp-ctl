@@ -20,6 +20,7 @@ const workerActAsRole = "roles/iam.serviceAccountUser"
 // production implementation.
 type discoverClient interface {
 	GetProjectNumber(ctx context.Context) (int64, error)
+	GetDefaultComputeServiceAccount(ctx context.Context) (string, error)
 	ListProjectRoles(ctx context.Context) ([]*iamv1.Role, error)
 	ListServiceAccounts(ctx context.Context) ([]*iamv1.ServiceAccount, error)
 	ListWorkloadIdentityPools(ctx context.Context) ([]*iamv1.WorkloadIdentityPool, error)
@@ -90,6 +91,13 @@ type TeardownManifest struct {
 	// WorkerGrantMembers are this installation's members on the shared
 	// worker service account's actAs binding; siblings' members stay.
 	WorkerGrantMembers []string `json:"workerGrantMembers"`
+	// DefaultComputeServiceAccount is the project's Compute Engine default
+	// account when it is not WorkerServiceAccount. The installation also
+	// holds actAs on it (NodePool VMs boot with it); it is never deleted.
+	DefaultComputeServiceAccount string `json:"defaultComputeServiceAccount,omitempty"`
+	// DefaultComputeGrantMembers are this installation's members on the
+	// project default account's actAs binding; siblings' members stay.
+	DefaultComputeGrantMembers []string `json:"defaultComputeGrantMembers,omitempty"`
 	// Unconfirmed are resources whose names resemble this installation's
 	// namespace but whose recorded identity does not prove ownership; they
 	// are reported for manual inspection and never removed.
@@ -101,7 +109,8 @@ func (m *TeardownManifest) Empty() bool {
 	return len(m.Roles) == 0 && len(m.TombstonedRoles) == 0 &&
 		len(m.ServiceAccounts) == 0 && len(m.Pools) == 0 &&
 		len(m.TombstonedPools) == 0 &&
-		len(m.ProjectBindings) == 0 && len(m.WorkerGrantMembers) == 0
+		len(m.ProjectBindings) == 0 && len(m.WorkerGrantMembers) == 0 &&
+		len(m.DefaultComputeGrantMembers) == 0
 }
 
 // DiscoverTeardown finds every IAM resource attributable to one
@@ -114,7 +123,8 @@ func (m *TeardownManifest) Empty() bool {
 //   - service accounts and pools carrying the installation's ownership
 //     stamp in their description,
 //   - project-policy bindings on those roles,
-//   - this installation's members on the shared worker account.
+//   - this installation's members on the shared worker account and, when
+//     it differs, on the project's Compute Engine default account.
 //
 // Ownership of accounts, pools and providers is proven by the description
 // stamp the CLI writes at create time, not by the resource name: names
@@ -235,22 +245,32 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 	// installations' members are out of scope and untouched. The worker
 	// account may already be gone (Compute API never enabled, or the
 	// project default replaced); its grants vanished with it.
-	workerPolicy, err := cloud.GetServiceAccountIAMPolicy(ctx, fmt.Sprintf("projects/%s/serviceAccounts/%s", projectID, manifest.WorkerServiceAccount))
-	if err != nil && !isNotFoundError(err) {
+	members, err := installationActAsMembers(ctx, cloud, projectID, manifest.WorkerServiceAccount, accountSet)
+	if err != nil {
 		return nil, fmt.Errorf("reading worker service-account IAM policy: %w", err)
 	}
-	if workerPolicy != nil {
-		for _, binding := range workerPolicy.Bindings {
-			if binding.Role != workerActAsRole {
-				continue
-			}
-			for _, member := range binding.Members {
-				email := strings.TrimPrefix(member, "serviceAccount:")
-				if accountSet[email] {
-					manifest.WorkerGrantMembers = append(manifest.WorkerGrantMembers, member)
-				}
-			}
+	manifest.WorkerGrantMembers = members
+
+	// The project's Compute Engine default account, when it is not the
+	// standard worker account, carries the same actAs grant: NodePool VMs
+	// boot with it. Failing to read it must not block the rest of the
+	// teardown (the Compute API may be disabled), so it is reported for
+	// manual inspection instead.
+	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	switch {
+	case err != nil:
+		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+			Kind:   "defaultComputeServiceAccount",
+			ID:     "unknown",
+			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); if it is not %s, remove this installation's actAs members from it manually", err, manifest.WorkerServiceAccount),
+		})
+	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount:
+		manifest.DefaultComputeServiceAccount = defaultCompute
+		members, err := installationActAsMembers(ctx, cloud, projectID, defaultCompute, accountSet)
+		if err != nil {
+			return nil, fmt.Errorf("reading the default Compute Engine service-account IAM policy: %w", err)
 		}
+		manifest.DefaultComputeGrantMembers = members
 	}
 
 	sort.Strings(manifest.Roles)
@@ -258,6 +278,7 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 	sort.Strings(manifest.TombstonedPools)
 	sort.Strings(manifest.ServiceAccounts)
 	sort.Strings(manifest.WorkerGrantMembers)
+	sort.Strings(manifest.DefaultComputeGrantMembers)
 	sort.Slice(manifest.Unconfirmed, func(i, j int) bool {
 		if manifest.Unconfirmed[i].Kind != manifest.Unconfirmed[j].Kind {
 			return manifest.Unconfirmed[i].Kind < manifest.Unconfirmed[j].Kind
@@ -348,4 +369,34 @@ func hexEncodeInfraID(infraID string) string {
 		out = append(out, hexDigits[infraID[i]>>4], hexDigits[infraID[i]&0x0f])
 	}
 	return string(out)
+}
+
+// installationActAsMembers returns this installation's members — the
+// discovered component accounts — on an account's actAs binding. Sibling
+// installations' members are out of scope. The account may already be gone
+// (Compute API never enabled, or the project default replaced); its grants
+// vanished with it.
+func installationActAsMembers(ctx context.Context, cloud discoverClient, projectID, account string, accountSet map[string]bool) ([]string, error) {
+	policy, err := cloud.GetServiceAccountIAMPolicy(ctx, fmt.Sprintf("projects/%s/serviceAccounts/%s", projectID, account))
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if policy == nil {
+		return nil, nil
+	}
+	var members []string
+	for _, binding := range policy.Bindings {
+		if binding.Role != workerActAsRole {
+			continue
+		}
+		for _, member := range binding.Members {
+			if accountSet[strings.TrimPrefix(member, "serviceAccount:")] {
+				members = append(members, member)
+			}
+		}
+	}
+	return members, nil
 }

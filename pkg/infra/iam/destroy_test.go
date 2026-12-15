@@ -3,6 +3,7 @@ package iam
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -411,4 +412,98 @@ func TestHumanOut(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTeardownProjectDefaultCompute checks discovery and teardown strip this
+// installation's actAs members from the project's Compute Engine default
+// account when it is not the standard worker account, keep sibling members,
+// and never block teardown when the project default cannot be read.
+func TestTeardownProjectDefaultCompute(t *testing.T) {
+	t.Run("When the project default is a legacy account it should strip only this installation's members", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.defaultCompute = legacyDefaultCompute
+		defaultResource := "projects/test-project/serviceAccounts/" + legacyDefaultCompute
+		mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+		sibling := "serviceAccount:other-nodepool-mgmt@test-project.iam.gserviceaccount.com"
+		cloud.accountPolicies[defaultResource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{
+			Role:    workerActAsRole,
+			Members: []string{mine, sibling},
+		}}}
+
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifest.DefaultComputeServiceAccount != legacyDefaultCompute {
+			t.Fatalf("DefaultComputeServiceAccount = %q", manifest.DefaultComputeServiceAccount)
+		}
+		if len(manifest.DefaultComputeGrantMembers) != 1 || manifest.DefaultComputeGrantMembers[0] != mine {
+			t.Fatalf("default members = %v, want only %s", manifest.DefaultComputeGrantMembers, mine)
+		}
+
+		result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := cloud.setPolicies[defaultResource]
+		if policy == nil {
+			t.Fatal("project default policy was not rewritten")
+		}
+		for _, binding := range policy.Bindings {
+			for _, member := range binding.Members {
+				if member == mine {
+					t.Fatalf("installation member %s was not stripped", mine)
+				}
+			}
+			if binding.Role == workerActAsRole && (len(binding.Members) != 1 || binding.Members[0] != sibling) {
+				t.Fatalf("sibling members = %v, want only %s", binding.Members, sibling)
+			}
+		}
+		found := false
+		for _, removed := range result.Removed {
+			if removed.Kind == "defaultComputeGrant" && removed.ID == mine {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("removals %+v do not record the project default grant", result.Removed)
+		}
+		for _, deleted := range cloud.deletedAccounts {
+			if strings.Contains(deleted, legacyDefaultCompute) {
+				t.Fatal("the project default account must never be deleted")
+			}
+		}
+	})
+
+	t.Run("When the project default is the standard account it should not report it separately", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifest.DefaultComputeServiceAccount != "" || len(manifest.DefaultComputeGrantMembers) != 0 {
+			t.Fatalf("unexpected project default: %q %v", manifest.DefaultComputeServiceAccount, manifest.DefaultComputeGrantMembers)
+		}
+	})
+
+	t.Run("When the project default cannot be read it should report it unconfirmed and continue", func(t *testing.T) {
+		cloud, rendered := newFakeTeardownCloud(t)
+		cloud.defaultComputeErr = errors.New("compute API disabled")
+		manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, resource := range manifest.Unconfirmed {
+			if resource.Kind == "defaultComputeServiceAccount" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("unconfirmed = %+v, want the unreadable project default", manifest.Unconfirmed)
+		}
+		if len(manifest.WorkerGrantMembers) != 1 {
+			t.Fatalf("worker members = %v; the standard worker grant must still be discovered", manifest.WorkerGrantMembers)
+		}
+	})
 }

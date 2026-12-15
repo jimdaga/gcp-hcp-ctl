@@ -154,15 +154,23 @@ func (o *UpdateOptions) Run(ctx context.Context, clusters clusterUpdater, servic
 		return nil, fmt.Errorf("cluster %s already pins contract %s at a different catalog revision (pinned UID %s, resolved UID %s); refusing to pin two revisions of one contract", o.ClusterName, pinned.Name, pinned.UID, resolved.Reference.UID)
 	}
 
+	// NodePool VMs boot with the project's Compute Engine default account;
+	// when it is not the contract worker account, the worker grants are
+	// converged onto it as well.
+	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reading the project's default Compute Engine service account: %w", err)
+	}
 	// Render the union: every pinned application plus the new one. Retention
 	// unions permissions across applications, so the convergence target is
 	// never the new contract's render alone.
 	base := plan.Input{
-		ProjectID:            o.ProjectID,
-		ProjectNumber:        projectNumber,
-		InfraID:              cluster.Spec.InfraID,
-		WorkerServiceAccount: worker,
-		OIDCIssuerURL:        cluster.Spec.IssuerURL,
+		ProjectID:                    o.ProjectID,
+		ProjectNumber:                projectNumber,
+		InfraID:                      cluster.Spec.InfraID,
+		WorkerServiceAccount:         worker,
+		DefaultComputeServiceAccount: defaultCompute,
+		OIDCIssuerURL:                cluster.Spec.IssuerURL,
 	}
 	renders, err := renderPinned(ctx, templates, base, pins, o.ClusterName)
 	if err != nil {
@@ -355,14 +363,15 @@ func unionPlan(renders []*plan.Plan, source gcpv1.WIFConfigTemplateReference) (*
 		return nil, fmt.Errorf("no contract applications to union")
 	}
 	union := &plan.Plan{
-		InfraID:              renders[0].InfraID,
-		ProjectID:            renders[0].ProjectID,
-		ProjectNumber:        renders[0].ProjectNumber,
-		SchemaVersion:        renders[0].SchemaVersion,
-		SourceReference:      source,
-		WorkerServiceAccount: renders[0].WorkerServiceAccount,
-		OIDCIssuerURL:        renders[0].OIDCIssuerURL,
-		WorkloadIdentityPool: renders[0].WorkloadIdentityPool,
+		InfraID:                      renders[0].InfraID,
+		ProjectID:                    renders[0].ProjectID,
+		ProjectNumber:                renders[0].ProjectNumber,
+		SchemaVersion:                renders[0].SchemaVersion,
+		SourceReference:              source,
+		WorkerServiceAccount:         renders[0].WorkerServiceAccount,
+		DefaultComputeServiceAccount: renders[0].DefaultComputeServiceAccount,
+		OIDCIssuerURL:                renders[0].OIDCIssuerURL,
+		WorkloadIdentityPool:         renders[0].WorkloadIdentityPool,
 		WorkloadIdentityProvider: plan.WorkloadIdentityProvider{
 			ID:             renders[0].WorkloadIdentityProvider.ID,
 			IssuerURL:      renders[0].WorkloadIdentityProvider.IssuerURL,
@@ -404,7 +413,7 @@ func unionPlan(renders []*plan.Plan, source gcpv1.WIFConfigTemplateReference) (*
 			wifBindings[binding.ServiceAccountEmail+"\x00"+binding.Member+"\x00"+binding.Role] = binding
 		}
 		for _, grant := range rendered.WorkerServiceAccountGrants {
-			workerGrants[grant.Member+"\x00"+grant.Role] = grant
+			workerGrants[grant.Member+"\x00"+grant.Role+"\x00"+grant.OnServiceAccount] = grant
 		}
 	}
 	for _, id := range sortedKeysOf(roles) {

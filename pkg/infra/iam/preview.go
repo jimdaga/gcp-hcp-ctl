@@ -46,6 +46,7 @@ const (
 // previewClient is the read-only cloud seam for the zero-write preview.
 type previewClient interface {
 	GetProjectNumber(ctx context.Context) (int64, error)
+	GetDefaultComputeServiceAccount(ctx context.Context) (string, error)
 	GetServiceAccountByEmail(ctx context.Context, email string) (*iamv1.ServiceAccount, error)
 	GetProjectRole(ctx context.Context, roleID string) (*iamv1.Role, error)
 	ListProjectRoles(ctx context.Context) ([]*iamv1.Role, error)
@@ -102,6 +103,18 @@ type ProviderFinding struct {
 
 // WorkerFinding is the exact default Compute worker account verification.
 type WorkerFinding struct {
+	Email    string `json:"email"`
+	UniqueID string `json:"uniqueId,omitempty"`
+	Status   string `json:"status"`
+	// ProjectDefault reports the project's Compute Engine default account
+	// when it differs from Email: NodePool VMs boot with it, so the worker
+	// grants are also applied to it.
+	ProjectDefault *DefaultComputeFinding `json:"projectDefault,omitempty"`
+}
+
+// DefaultComputeFinding is the project's Compute Engine default account when
+// it is not the standard PROJECT_NUMBER-compute account.
+type DefaultComputeFinding struct {
 	Email    string `json:"email"`
 	UniqueID string `json:"uniqueId,omitempty"`
 	Status   string `json:"status"`
@@ -167,13 +180,18 @@ func (o *PreviewOptions) Run(ctx context.Context, cloud previewClient, services 
 		return nil, fmt.Errorf("reading project number: %w", err)
 	}
 	workerEmail := fmt.Sprintf("%d-compute@developer.gserviceaccount.com", projectNumber)
+	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reading the project's default Compute Engine service account (NodePool VMs boot with it, so its actAs grants cannot be planned without it): %w", err)
+	}
 	rendered, err := plan.Build(resolved.Template.Spec, plan.Input{
-		ProjectID:            o.ProjectID,
-		ProjectNumber:        strconv.FormatInt(projectNumber, 10),
-		InfraID:              o.InfraID,
-		WorkerServiceAccount: workerEmail,
-		OIDCIssuerURL:        o.OIDCIssuerURL,
-		SourceReference:      resolved.Reference,
+		ProjectID:                    o.ProjectID,
+		ProjectNumber:                strconv.FormatInt(projectNumber, 10),
+		InfraID:                      o.InfraID,
+		WorkerServiceAccount:         workerEmail,
+		DefaultComputeServiceAccount: defaultCompute,
+		OIDCIssuerURL:                o.OIDCIssuerURL,
+		SourceReference:              resolved.Reference,
 	})
 	if err != nil {
 		return nil, err
@@ -245,6 +263,32 @@ func (o *PreviewOptions) checkWorker(ctx context.Context, preview *Preview, clou
 	default:
 		preview.Worker.Status = "UNKNOWN"
 		preview.block(fmt.Sprintf("reading worker service account: %v", err))
+	}
+	o.checkProjectDefault(ctx, preview, cloud, rendered)
+}
+
+// checkProjectDefault verifies the project's Compute Engine default account
+// when it is not the standard worker account. NodePool VMs that name no
+// account boot with the project default, so the component accounts need
+// actAs on it; the plan grants it alongside the contract worker grant.
+func (o *PreviewOptions) checkProjectDefault(ctx context.Context, preview *Preview, cloud previewClient, rendered *plan.Plan) {
+	if rendered.DefaultComputeServiceAccount == "" {
+		return
+	}
+	finding := &DefaultComputeFinding{Email: rendered.DefaultComputeServiceAccount}
+	preview.Worker.ProjectDefault = finding
+	account, err := cloud.GetServiceAccountByEmail(ctx, rendered.DefaultComputeServiceAccount)
+	switch {
+	case err == nil:
+		finding.UniqueID = account.UniqueId
+		finding.Status = "EXISTS"
+		preview.warn(fmt.Sprintf("the project's default Compute Engine service account is %s, not %s; NodePool VMs boot with the project default, so the worker actAs grants are also applied to it", rendered.DefaultComputeServiceAccount, rendered.WorkerServiceAccount))
+	case isNotFoundError(err):
+		finding.Status = "MISSING"
+		preview.block(fmt.Sprintf("the project's default Compute Engine service account %s does not exist; NodePool VMs cannot boot until the project default is set to an existing account", rendered.DefaultComputeServiceAccount))
+	default:
+		finding.Status = "UNKNOWN"
+		preview.block(fmt.Sprintf("reading the project's default Compute Engine service account: %v", err))
 	}
 }
 
@@ -363,6 +407,11 @@ func (o *PreviewOptions) checkPermissions(ctx context.Context, preview *Preview,
 // block records one blocking condition.
 func (p *Preview) block(reason string) {
 	p.Blocking = append(p.Blocking, reason)
+}
+
+// warn records one non-blocking finding.
+func (p *Preview) warn(reason string) {
+	p.Warnings = append(p.Warnings, reason)
 }
 
 // roleID extracts the short role ID from a full resource name.
