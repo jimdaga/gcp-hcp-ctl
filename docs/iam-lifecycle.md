@@ -103,8 +103,43 @@ account, the worker actAs grants are applied to **both** accounts, the
 preview warns and names the project default, and the receipt records both
 grants. The Cluster still records the standard worker account, which is what
 the platform contract requires. A project default that does not exist blocks
-the run. `iam verify` and `iam update` expect the grants on the project
-default too, and `iam destroy` strips this installation's members from it.
+the run. `iam verify` expects the grants on the project default too, `iam
+update` converges them when it applies a new contract, and `iam destroy`
+strips this installation's members from it.
+
+If the project default changes after `iam create`, the grants stay on the
+former default and the new default has none, so new NodePool VMs fail to
+boot until the new default is granted (see the repair below). `iam destroy`
+does not depend on the current default: it checks this installation's actAs
+members on every service account in the project (one IAM policy read per
+account) and strips them wherever they are, so a former default is cleaned up
+too.
+
+##### Repairing an existing cluster
+
+Clusters created before the CLI granted the project default, or whose project
+default changed afterwards, show the grants as `MISSING` on the project
+default in `iam verify`. `iam update` with the contract the cluster already
+pins returns "already applied" without writing anything, so it does not
+repair this. Grant the missing members by hand — exactly the members `iam
+verify` lists, normally the cluster's `nodepool-mgmt` and `gcp-pd-csi`
+accounts:
+
+```bash
+DEFAULT_SA=$(gcloud compute project-info describe --project "$PROJECT_ID" \
+  --format='value(defaultServiceAccount)')
+for component in nodepool-mgmt gcp-pd-csi; do
+  gcloud iam service-accounts add-iam-policy-binding "$DEFAULT_SA" \
+    --project "$PROJECT_ID" \
+    --member "serviceAccount:${INFRA_ID}-${component}@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role roles/iam.serviceAccountUser
+done
+osd iam verify <cluster-name>   # the project default grants now MATCH
+```
+
+CAPG retries failed instance creates, so stuck NodePool machines come up once
+the grant propagates. Applying a newer contract with `iam update` also
+converges these grants.
 
 #### Choosing an infra ID
 
@@ -223,8 +258,9 @@ removed (`--yes` skips the prompt for automation). Removal is convergent —
 re-running after a partial failure completes the remainder — and ordered:
 
 1. project bindings on the installation's roles,
-2. this installation's members on the shared worker service account (and on
-   the project's default Compute Engine service account when it differs),
+2. this installation's members on the shared worker service account and on
+   any other service account in the project (the project's current or former
+   Compute Engine default),
 3. the component service accounts,
 4. the workload identity providers, then the pools,
 5. the custom roles, last, once nothing references them.
@@ -234,11 +270,13 @@ Two safety properties are guaranteed:
 - **The shared default Compute worker service account is never deleted.**
   Only this installation's members are stripped from its policy; sibling
   installations in the same project keep their grants. The same holds for
-  the project's default Compute Engine service account when it differs. If
-  the project default or its IAM policy cannot be read (for example, the
-  Compute API is disabled or the caller lacks access to that account), it is
-  listed as unconfirmed for manual inspection and the rest of the teardown
-  proceeds.
+  every other shared account the installation's members are stripped from,
+  including the project's current or former Compute Engine default, and
+  unrelated bindings — conditional ones included — are written back
+  unchanged. If the project default or an account's IAM policy cannot be
+  read (for example, the Compute API is disabled or the caller lacks access
+  to that account), it is listed as unconfirmed for manual inspection and the
+  rest of the teardown proceeds.
 - **Soft-deleted (tombstoned) roles and pools are listed for visibility but
   not touched** — they are already gone, and their names stay reserved by
   Google regardless.
@@ -268,7 +306,7 @@ remains the authority afterwards.
 
 | Status | Meaning | Remediation |
 |---|---|---|
-| `MISSING` | A pinned resource or grant is absent | `iam update` converges it; or `iam create` with the same version |
+| `MISSING` | A pinned resource or grant is absent | `iam update` with a new contract converges it; or `iam create` with the same version. Re-applying the already-pinned contract is a no-op — for worker grants missing on the project default, see [Repairing an existing cluster](#repairing-an-existing-cluster) |
 | `DIVERGED` | A resource exists with different content than rendered | Manual: reconcile the content in the console, then re-verify. `iam update` refuses to run over divergence |
 | `TOMBSTONE` | A soft-deleted resource holds the pinned name | Manual: deleted names stay reserved by Google; the resource cannot be resurrected. Choose a different infra ID for a new installation |
 | `EXTRA` | A grant exists beyond the pinned expectation | Informational: retention never removes grants. Drop it manually in the console if it is unwanted |

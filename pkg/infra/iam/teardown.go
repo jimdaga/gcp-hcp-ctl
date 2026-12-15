@@ -26,7 +26,7 @@ type teardownClient interface {
 // RemovedResource records one removed item.
 type RemovedResource struct {
 	// Kind is the resource kind (customRole, serviceAccount, provider,
-	// workloadIdentityPool, projectBinding, workerGrant, defaultComputeGrant).
+	// workloadIdentityPool, projectBinding, workerGrant, sharedAccountGrant).
 	Kind string `json:"kind"`
 	// ID is the resource identifier.
 	ID string `json:"id"`
@@ -74,7 +74,8 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 	}
 
 	// 2. This installation's members on the shared worker account and on
-	// the project's Compute Engine default account when it differs.
+	// other shared accounts (the project's current or former Compute Engine
+	// default).
 	if len(manifest.WorkerGrantMembers) > 0 {
 		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, manifest.WorkerServiceAccount, manifest.WorkerGrantMembers, "workerGrant")
 		if err != nil {
@@ -83,10 +84,10 @@ func RunTeardown(ctx context.Context, cloud teardownClient, manifest *TeardownMa
 			result.Removed = append(result.Removed, removed...)
 		}
 	}
-	if len(manifest.DefaultComputeGrantMembers) > 0 {
-		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, manifest.DefaultComputeServiceAccount, manifest.DefaultComputeGrantMembers, "defaultComputeGrant")
+	for _, grant := range manifest.SharedAccountGrants {
+		removed, err := stripActAsMembers(ctx, cloud, manifest.ProjectID, grant.ServiceAccount, grant.Members, "sharedAccountGrant")
 		if err != nil {
-			failures = append(failures, fmt.Errorf("stripping this installation's members from the default Compute Engine service account: %w", err))
+			failures = append(failures, fmt.Errorf("stripping this installation's members from service account %s: %w", grant.ServiceAccount, err))
 		} else {
 			result.Removed = append(result.Removed, removed...)
 		}

@@ -437,8 +437,8 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		if manifest.DefaultComputeServiceAccount != legacyDefaultCompute {
 			t.Fatalf("DefaultComputeServiceAccount = %q", manifest.DefaultComputeServiceAccount)
 		}
-		if len(manifest.DefaultComputeGrantMembers) != 1 || manifest.DefaultComputeGrantMembers[0] != mine {
-			t.Fatalf("default members = %v, want only %s", manifest.DefaultComputeGrantMembers, mine)
+		if got := sharedMembers(manifest, legacyDefaultCompute); len(got) != 1 || got[0] != mine {
+			t.Fatalf("default members = %v, want only %s", got, mine)
 		}
 
 		result, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard())
@@ -468,7 +468,7 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		}
 		found := false
 		for _, removed := range result.Removed {
-			if removed.Kind == "defaultComputeGrant" && removed.ID == mine {
+			if removed.Kind == "sharedAccountGrant" && removed.ID == mine {
 				found = true
 			}
 		}
@@ -488,8 +488,8 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if manifest.DefaultComputeServiceAccount != "" || len(manifest.DefaultComputeGrantMembers) != 0 {
-			t.Fatalf("unexpected project default: %q %v", manifest.DefaultComputeServiceAccount, manifest.DefaultComputeGrantMembers)
+		if manifest.DefaultComputeServiceAccount != "" || len(manifest.SharedAccountGrants) != 0 {
+			t.Fatalf("unexpected project default: %q %+v", manifest.DefaultComputeServiceAccount, manifest.SharedAccountGrants)
 		}
 	})
 
@@ -512,8 +512,8 @@ func TestTeardownProjectDefaultCompute(t *testing.T) {
 		if !found {
 			t.Fatalf("unconfirmed = %+v, want the project default with an unreadable policy", manifest.Unconfirmed)
 		}
-		if manifest.DefaultComputeServiceAccount != "" || len(manifest.DefaultComputeGrantMembers) != 0 {
-			t.Fatalf("unreadable project default must not be a strip target: %q %v", manifest.DefaultComputeServiceAccount, manifest.DefaultComputeGrantMembers)
+		if got := sharedMembers(manifest, legacyDefaultCompute); len(got) != 0 {
+			t.Fatalf("unreadable project default must not be a strip target: %v", got)
 		}
 		if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
 			t.Fatalf("teardown failed: %v", err)
@@ -592,5 +592,85 @@ func TestTeardownPreservesConditionalBindings(t *testing.T) {
 	}
 	if other := written.Bindings[1]; other.Role != "roles/iam.serviceAccountTokenCreator" || len(other.Members) != 1 {
 		t.Errorf("unrelated binding changed: %+v", other)
+	}
+}
+
+// sharedMembers returns the manifest's members to strip from one shared
+// account.
+func sharedMembers(manifest *TeardownManifest, account string) []string {
+	for _, grant := range manifest.SharedAccountGrants {
+		if grant.ServiceAccount == account {
+			return grant.Members
+		}
+	}
+	return nil
+}
+
+// TestTeardownFormerProjectDefault checks destroy strips this installation's
+// actAs members from a former project default: create granted on account A,
+// the project default later changed to B, and teardown must still clean A.
+func TestTeardownFormerProjectDefault(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	const formerDefault = "former-default@test-project.iam.gserviceaccount.com"
+	const currentDefault = "current-default@test-project.iam.gserviceaccount.com"
+	cloud.defaultCompute = currentDefault
+	cloud.accounts = append(cloud.accounts,
+		&iamv1.ServiceAccount{Email: formerDefault, UniqueId: "former"},
+		&iamv1.ServiceAccount{Email: currentDefault, UniqueId: "current"},
+	)
+	mine := "serviceAccount:" + rendered.ServiceAccounts[0].Email
+	sibling := "serviceAccount:other-nodepool-mgmt@test-project.iam.gserviceaccount.com"
+	formerResource := "projects/test-project/serviceAccounts/" + formerDefault
+	cloud.accountPolicies[formerResource] = &iamv1.Policy{Bindings: []*iamv1.Binding{{
+		Role:    workerActAsRole,
+		Members: []string{mine, sibling},
+	}}}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.DefaultComputeServiceAccount != currentDefault {
+		t.Fatalf("DefaultComputeServiceAccount = %q, want %q", manifest.DefaultComputeServiceAccount, currentDefault)
+	}
+	if got := sharedMembers(manifest, formerDefault); len(got) != 1 || got[0] != mine {
+		t.Fatalf("former default members = %v, want only %s", got, mine)
+	}
+	if got := sharedMembers(manifest, currentDefault); len(got) != 0 {
+		t.Fatalf("current default members = %v, want none (never granted)", got)
+	}
+
+	if _, err := RunTeardown(t.Context(), cloud, manifest, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	written := cloud.setPolicies[formerResource]
+	if written == nil || len(written.Bindings) != 1 || len(written.Bindings[0].Members) != 1 || written.Bindings[0].Members[0] != sibling {
+		t.Fatalf("former default policy = %+v, want only the sibling's actAs grant left", written)
+	}
+}
+
+// TestTeardownUnreadableSharedAccount checks a shared account whose policy
+// cannot be read is reported unconfirmed without blocking discovery.
+func TestTeardownUnreadableSharedAccount(t *testing.T) {
+	cloud, rendered := newFakeTeardownCloud(t)
+	const locked = "locked@test-project.iam.gserviceaccount.com"
+	cloud.accounts = append(cloud.accounts, &iamv1.ServiceAccount{Email: locked, UniqueId: "locked"})
+	cloud.accountPolicyErrs = map[string]error{"projects/test-project/serviceAccounts/" + locked: &googleapi.Error{Code: 403, Message: "denied"}}
+
+	manifest, err := DiscoverTeardown(t.Context(), cloud, "test-project", rendered.InfraID)
+	if err != nil {
+		t.Fatalf("discovery failed on one unreadable shared account: %v", err)
+	}
+	found := false
+	for _, resource := range manifest.Unconfirmed {
+		if resource.Kind == "serviceAccountPolicy" && resource.ID == locked {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unconfirmed = %+v, want the unreadable shared account", manifest.Unconfirmed)
+	}
+	if len(manifest.WorkerGrantMembers) != 1 || len(manifest.ServiceAccounts) != len(rendered.ServiceAccounts) {
+		t.Fatalf("discovery incomplete: worker=%v accounts=%v", manifest.WorkerGrantMembers, manifest.ServiceAccounts)
 	}
 }

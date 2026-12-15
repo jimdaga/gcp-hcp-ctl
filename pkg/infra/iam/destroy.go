@@ -176,8 +176,11 @@ func renderManifest(w io.Writer, manifest *TeardownManifest) error {
 		lines = append(lines, "  "+member)
 	}
 	if manifest.DefaultComputeServiceAccount != "" {
-		lines = append(lines, fmt.Sprintf("Project default Compute Engine service account (never deleted) members to strip from %s (%d):", manifest.DefaultComputeServiceAccount, len(manifest.DefaultComputeGrantMembers)))
-		for _, member := range manifest.DefaultComputeGrantMembers {
+		lines = append(lines, fmt.Sprintf("Project default Compute Engine service account: %s", manifest.DefaultComputeServiceAccount))
+	}
+	for _, grant := range manifest.SharedAccountGrants {
+		lines = append(lines, fmt.Sprintf("Shared service account (never deleted) members to strip from %s (%d):", grant.ServiceAccount, len(grant.Members)))
+		for _, member := range grant.Members {
 			lines = append(lines, "  "+member)
 		}
 	}

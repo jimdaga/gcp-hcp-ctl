@@ -58,6 +58,15 @@ type UnconfirmedResource struct {
 	Detail string `json:"detail"`
 }
 
+// SharedAccountGrant is this installation's members on one shared account's
+// actAs binding.
+type SharedAccountGrant struct {
+	// ServiceAccount is the shared account email.
+	ServiceAccount string `json:"serviceAccount"`
+	// Members are this installation's members holding actAs on it.
+	Members []string `json:"members"`
+}
+
 // TeardownManifest is the complete found set of one installation's IAM in
 // the project: everything the namespace closure identifies, before any
 // removal. It is the confirmation document — the customer sees exactly
@@ -91,13 +100,15 @@ type TeardownManifest struct {
 	// WorkerGrantMembers are this installation's members on the shared
 	// worker service account's actAs binding; siblings' members stay.
 	WorkerGrantMembers []string `json:"workerGrantMembers"`
-	// DefaultComputeServiceAccount is the project's Compute Engine default
-	// account when it is not WorkerServiceAccount. The installation also
-	// holds actAs on it (NodePool VMs boot with it); it is never deleted.
+	// DefaultComputeServiceAccount is the project's current Compute Engine
+	// default account when it is not WorkerServiceAccount; informational.
 	DefaultComputeServiceAccount string `json:"defaultComputeServiceAccount,omitempty"`
-	// DefaultComputeGrantMembers are this installation's members on the
-	// project default account's actAs binding; siblings' members stay.
-	DefaultComputeGrantMembers []string `json:"defaultComputeGrantMembers,omitempty"`
+	// SharedAccountGrants are this installation's actAs members on shared
+	// accounts other than WorkerServiceAccount: the project's current
+	// Compute Engine default and any former default the grant was applied
+	// to before the project default changed. The accounts are never
+	// deleted; siblings' members stay.
+	SharedAccountGrants []SharedAccountGrant `json:"sharedAccountGrants,omitempty"`
 	// Unconfirmed are resources whose names resemble this installation's
 	// namespace but whose recorded identity does not prove ownership; they
 	// are reported for manual inspection and never removed.
@@ -110,7 +121,7 @@ func (m *TeardownManifest) Empty() bool {
 		len(m.ServiceAccounts) == 0 && len(m.Pools) == 0 &&
 		len(m.TombstonedPools) == 0 &&
 		len(m.ProjectBindings) == 0 && len(m.WorkerGrantMembers) == 0 &&
-		len(m.DefaultComputeGrantMembers) == 0
+		len(m.SharedAccountGrants) == 0
 }
 
 // DiscoverTeardown finds every IAM resource attributable to one
@@ -123,8 +134,9 @@ func (m *TeardownManifest) Empty() bool {
 //   - service accounts and pools carrying the installation's ownership
 //     stamp in their description,
 //   - project-policy bindings on those roles,
-//   - this installation's members on the shared worker account and, when
-//     it differs, on the project's Compute Engine default account.
+//   - this installation's members on the shared worker account and on any
+//     other project account's actAs binding (the project's Compute Engine
+//     default, current or former).
 //
 // Ownership of accounts, pools and providers is proven by the description
 // stamp the CLI writes at create time, not by the resource name: names
@@ -251,32 +263,52 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 	}
 	manifest.WorkerGrantMembers = members
 
-	// The project's Compute Engine default account, when it is not the
-	// standard worker account, carries the same actAs grant: NodePool VMs
-	// boot with it. Failing to read the account or its policy must not
-	// block the rest of the teardown (the Compute API may be disabled, or
-	// the caller may lack access to that one account), so it is reported
-	// for manual inspection instead.
+	// The worker actAs grant is also applied to the project's Compute Engine
+	// default when it differs (NodePool VMs boot with it). The default can
+	// change after create, so the grant may sit on a former default the
+	// project no longer reports. Destroy has no record of where grants went
+	// — it runs from the infra ID alone — so every shared account is
+	// checked: all listed project accounts except this installation's own
+	// (deleted below, taking their policies with them), plus the current
+	// default in case it is not listed. Only this installation's members are
+	// ever stripped. A read failure must not block the rest of the teardown,
+	// so it is reported for manual inspection instead.
+	shared := map[string]bool{}
+	for _, account := range accounts {
+		if !accountSet[account.Email] && account.Email != manifest.WorkerServiceAccount {
+			shared[account.Email] = true
+		}
+	}
 	defaultCompute, err := cloud.GetDefaultComputeServiceAccount(ctx)
 	switch {
 	case err != nil:
 		manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
 			Kind:   "defaultComputeServiceAccount",
 			ID:     "unknown",
-			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); if it is not %s, remove this installation's actAs members from it manually", err, manifest.WorkerServiceAccount),
+			Detail: fmt.Sprintf("could not read the project's default Compute Engine service account (%v); the project's listed accounts were still checked, but if the default lives outside this project, remove this installation's actAs members from it manually", err),
 		})
 	case defaultCompute != "" && defaultCompute != manifest.WorkerServiceAccount:
-		members, err := installationActAsMembers(ctx, cloud, projectID, defaultCompute, accountSet)
-		if err != nil {
-			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
-				Kind:   "defaultComputeServiceAccount",
-				ID:     defaultCompute,
-				Detail: fmt.Sprintf("could not read the IAM policy of the project's default Compute Engine service account (%v); remove this installation's actAs members from it manually", err),
-			})
-			break
-		}
 		manifest.DefaultComputeServiceAccount = defaultCompute
-		manifest.DefaultComputeGrantMembers = members
+		shared[defaultCompute] = true
+	}
+	for _, account := range sortedKeysOf(shared) {
+		members, err := installationActAsMembers(ctx, cloud, projectID, account, accountSet)
+		if err != nil {
+			kind := "serviceAccountPolicy"
+			if account == defaultCompute {
+				kind = "defaultComputeServiceAccount"
+			}
+			manifest.Unconfirmed = append(manifest.Unconfirmed, UnconfirmedResource{
+				Kind:   kind,
+				ID:     account,
+				Detail: fmt.Sprintf("could not read the account's IAM policy (%v); remove this installation's actAs members from it manually", err),
+			})
+			continue
+		}
+		if len(members) > 0 {
+			sort.Strings(members)
+			manifest.SharedAccountGrants = append(manifest.SharedAccountGrants, SharedAccountGrant{ServiceAccount: account, Members: members})
+		}
 	}
 
 	sort.Strings(manifest.Roles)
@@ -284,7 +316,6 @@ func DiscoverTeardown(ctx context.Context, cloud discoverClient, projectID, infr
 	sort.Strings(manifest.TombstonedPools)
 	sort.Strings(manifest.ServiceAccounts)
 	sort.Strings(manifest.WorkerGrantMembers)
-	sort.Strings(manifest.DefaultComputeGrantMembers)
 	sort.Slice(manifest.Unconfirmed, func(i, j int) bool {
 		if manifest.Unconfirmed[i].Kind != manifest.Unconfirmed[j].Kind {
 			return manifest.Unconfirmed[i].Kind < manifest.Unconfirmed[j].Kind
