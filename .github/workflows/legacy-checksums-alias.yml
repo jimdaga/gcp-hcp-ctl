@@ -1,0 +1,67 @@
+name: Legacy checksums alias
+
+# Konflux publishes osd_<version>_SHA256SUMS (no leading "v"), because the
+# release pipeline derives the GitHub tag from that file name and prepends
+# "v" itself. osd binaries up to v0.0.15 look for osd_<tag>_SHA256SUMS
+# (with the "v") and cannot self-update without it. This workflow adds that
+# legacy name as a copy of the published checksum file. Remove it once no
+# supported install predates v1.0.1.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to backfill (for example v1.0.1)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: legacy-checksums-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  alias:
+    name: Add osd_<tag>_SHA256SUMS
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Copy the checksum file to its legacy name
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping non-release tag '$RELEASE_TAG'."
+            exit 0
+          fi
+          version="${RELEASE_TAG#v}"
+          current="osd_${version}_SHA256SUMS"
+          legacy="osd_${RELEASE_TAG}_SHA256SUMS"
+
+          assets() { gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'; }
+
+          if assets | grep -qxF "$legacy"; then
+            echo "$legacy already present."
+            exit 0
+          fi
+          # Wait briefly in case assets are still uploading.
+          for _ in $(seq 1 30); do
+            assets | grep -qxF "$current" && break
+            sleep 10
+          done
+          if ! assets | grep -qxF "$current"; then
+            echo "$current not found on $RELEASE_TAG; nothing to alias."
+            exit 0
+          fi
+
+          workdir=$(mktemp -d)
+          gh release download "$RELEASE_TAG" --pattern "$current" --dir "$workdir"
+          cp "$workdir/$current" "$workdir/$legacy"
+          gh release upload "$RELEASE_TAG" "$workdir/$legacy"
+          echo "Uploaded $legacy to $RELEASE_TAG."
